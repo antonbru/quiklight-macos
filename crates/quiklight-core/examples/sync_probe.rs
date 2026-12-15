@@ -41,7 +41,7 @@ fn main() {
         .as_ref()
         .map(|i| i.led_count as usize)
         .filter(|n| *n > 0)
-        .unwrap_or_else(|| DEFAULT_LED_COUNT as usize);
+        .unwrap_or(DEFAULT_LED_COUNT as usize);
     println!(
         "sync_probe: LED = {led_count}, прошивка = {}",
         info.map(|i| i.firmware_string())

@@ -4,7 +4,7 @@
 //! Общение с UI — через каналы: `Command` (из UI) и `WorkerEvent` (в UI).
 //! Поток не трогает AppKit: только HID + ScreenCaptureKit + чистая логика.
 
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 use hidapi::HidApi;
@@ -72,7 +72,7 @@ pub enum WorkerEvent {
 /// Запустить фоновый поток.
 pub fn spawn(
     cmd_rx: Receiver<Command>,
-    events_tx: Sender<WorkerEvent>,
+    events_tx: SyncSender<WorkerEvent>,
 ) -> std::thread::JoinHandle<()> {
     let guard_tx = events_tx.clone();
     std::thread::Builder::new()
@@ -111,7 +111,7 @@ struct State {
     capture_retry_at: Instant,
 }
 
-fn run(cmd_rx: Receiver<Command>, events_tx: Sender<WorkerEvent>) {
+fn run(cmd_rx: Receiver<Command>, events_tx: SyncSender<WorkerEvent>) {
     let mut state = State {
         settings: Settings::default(),
         mode: Mode::Off,
@@ -191,7 +191,7 @@ fn frame_interval(state: &State) -> Option<Duration> {
 }
 
 /// Обработать команду. Возвращает `false`, если поток должен завершиться.
-fn handle_command(state: &mut State, cmd: Command, events_tx: &Sender<WorkerEvent>) -> bool {
+fn handle_command(state: &mut State, cmd: Command, events_tx: &SyncSender<WorkerEvent>) -> bool {
     match cmd {
         Command::Quit => return false,
         Command::SetPower(on) => {
@@ -255,7 +255,7 @@ fn handle_command(state: &mut State, cmd: Command, events_tx: &Sender<WorkerEven
 }
 
 /// Применить текущий режим к устройству.
-fn apply_mode(state: &mut State, events_tx: &Sender<WorkerEvent>) {
+fn apply_mode(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
     match state.mode {
         Mode::Off => {}
         Mode::Static => apply_static(state, events_tx),
@@ -278,7 +278,7 @@ fn apply_mode(state: &mut State, events_tx: &Sender<WorkerEvent>) {
     }
 }
 
-fn apply_static(state: &mut State, events_tx: &Sender<WorkerEvent>) {
+fn apply_static(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
     let (r, g, b) = state.color;
     if let Some(device) = device_or_reconnect(state, events_tx) {
         let id = device.next_session_id();
@@ -289,7 +289,7 @@ fn apply_static(state: &mut State, events_tx: &Sender<WorkerEvent>) {
     }
 }
 
-fn turn_off_and_report(state: &mut State, events_tx: &Sender<WorkerEvent>) {
+fn turn_off_and_report(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
     if let Some(device) = state.device.as_mut() {
         if let Err(e) = device.turn_off_all() {
             state.device = None;
@@ -306,7 +306,7 @@ fn turn_off_and_report(state: &mut State, events_tx: &Sender<WorkerEvent>) {
 /// сообщить в UI (анти-спам: попытки не чаще раза в секунду).
 fn device_or_reconnect<'a>(
     state: &'a mut State,
-    events_tx: &Sender<WorkerEvent>,
+    events_tx: &SyncSender<WorkerEvent>,
 ) -> Option<&'a mut Device> {
     if state.device.is_none() {
         if Instant::now() < state.reconnect_at {
@@ -359,7 +359,7 @@ fn read_device_info_of(device: &mut Device) -> Option<DeviceInfo> {
 }
 
 /// Устройство перестало отвечать: закрыть дескриптор и сообщить в UI.
-fn device_lost(state: &mut State, events_tx: &Sender<WorkerEvent>, error: &DeviceError) {
+fn device_lost(state: &mut State, events_tx: &SyncSender<WorkerEvent>, error: &DeviceError) {
     state.device = None;
     let _ = events_tx.send(WorkerEvent::DeviceChanged {
         connected: false,
@@ -371,7 +371,7 @@ fn device_lost(state: &mut State, events_tx: &Sender<WorkerEvent>, error: &Devic
 }
 
 /// Прочитать информацию об устройстве и сообщить о подключении.
-fn report_device(state: &mut State, events_tx: &Sender<WorkerEvent>) {
+fn report_device(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
     match device_or_reconnect(state, events_tx) {
         Some(device) => {
             let info = read_device_info_of(device);
@@ -409,7 +409,7 @@ fn sync_error_message(prefix: &str, e: &CaptureError) -> String {
 }
 
 /// Один шаг screen sync: захват → извлечение цветов → отправка SC-кадра.
-fn sync_step(state: &mut State, events_tx: &Sender<WorkerEvent>) {
+fn sync_step(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
     // Бэкофф после ошибок захвата: не долбить ScreenCaptureKit каждый тик.
     if Instant::now() < state.capture_retry_at {
         return;
@@ -487,7 +487,7 @@ fn sync_step(state: &mut State, events_tx: &Sender<WorkerEvent>) {
 /// краёв): ядро — ярко-оранжевое, к верху переходит в красный и гаснет.
 /// Мерцание — резкие скачки (несколько раз в секунду) с общей «групповой»
 /// составляющей: соседние LED вспыхивают и гаснут языками, как живой огонь.
-fn fireplace_step(state: &mut State, events_tx: &Sender<WorkerEvent>) {
+fn fireplace_step(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
     let layout = state.settings.layout_effective(state.device_led);
     if layout.total() == 0 {
         return;

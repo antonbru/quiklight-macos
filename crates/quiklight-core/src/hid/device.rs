@@ -73,9 +73,9 @@ fn next_session(current: u8) -> u8 {
 
 /// Пара (id, action) из заголовка кадра RB или SC — для сверки ответа с запросом.
 fn frame_id_action(frame: &[u8]) -> Option<(u8, u8)> {
-    if frame.len() >= 5 && &frame[0..2] == *b"RB" {
+    if frame.len() >= 5 && frame[0..2] == *b"RB" {
         Some((frame[3], frame[4]))
-    } else if frame.len() >= 6 && &frame[0..2] == *b"SC" {
+    } else if frame.len() >= 6 && frame[0..2] == *b"SC" {
         Some((frame[4], frame[5]))
     } else {
         None
@@ -259,7 +259,7 @@ impl Device {
     /// мусоре пропускаем и ищем следующий кандидат.
     pub fn parse_rb_response(buf: &[u8]) -> Result<Vec<u8>, DeviceError> {
         for start in 0..buf.len().saturating_sub(1) {
-            if &buf[start..start + 2] != *b"RB" {
+            if buf[start..start + 2] != *b"RB" {
                 continue;
             }
             if buf.len() < start + 3 {

@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
@@ -26,7 +26,7 @@ pub(crate) type PresetButton = (u8, u8, u8, Retained<NSButton>);
 /// Ивар-хранилище делегата приложения.
 pub(crate) struct AppIvars {
     /// Канал команд в фоновый поток.
-    pub(crate) cmd: RefCell<Sender<Command>>,
+    pub(crate) cmd: RefCell<SyncSender<Command>>,
     /// Канал событий из фонового потока (опрашивается таймером).
     pub(crate) events: RefCell<Receiver<WorkerEvent>>,
 
@@ -53,7 +53,7 @@ pub(crate) struct AppIvars {
 
     // Обновление приложения.
     /// Клон канала событий для потоков проверки/загрузки обновления.
-    pub(crate) updater_events: RefCell<Sender<WorkerEvent>>,
+    pub(crate) updater_events: RefCell<SyncSender<WorkerEvent>>,
     /// Пункт меню «Проверить обновление…».
     pub(crate) check_update_item: RefCell<Option<Retained<NSMenuItem>>>,
     /// Скачанный и проверенный бандл, готовый к подмене.

@@ -18,7 +18,7 @@ mod ui;
 mod updater;
 
 use std::cell::{Cell, RefCell};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, SyncSender};
 
 use objc2::{sel, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
@@ -36,8 +36,10 @@ fn main() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     // Каналы UI ↔ фоновый поток.
-    let (cmd_tx, cmd_rx): (Sender<Command>, _) = mpsc::channel();
-    let (evt_tx, evt_rx): (Sender<WorkerEvent>, _) = mpsc::channel();
+    // Каналы ограниченные: очередь команд не распухает от тиков слайдера при
+    // отстающем воркере, события не копятся без читающего UI.
+    let (cmd_tx, cmd_rx): (SyncSender<Command>, _) = mpsc::sync_channel(64);
+    let (evt_tx, evt_rx): (SyncSender<WorkerEvent>, _) = mpsc::sync_channel(256);
     // Клон для потока обновлений: события идут в тот же канал, который
     // опрашивает таймер UI.
     let evt_tx_updater = evt_tx.clone();
