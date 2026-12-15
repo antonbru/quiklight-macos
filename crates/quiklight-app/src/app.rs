@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, SyncSender};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
-use objc2::{define_class, msg_send, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 
 use objc2_app_kit::{
     NSApplication, NSButton, NSControlStateValueOff, NSControlStateValueOn, NSMenuItem, NSSlider,
@@ -49,6 +49,8 @@ pub(crate) struct AppIvars {
     pub(crate) preset_items: RefCell<Vec<PresetButton>>,
     /// Пресет, вокруг которого сейчас нарисовано кольцо (`None` — без кольца).
     pub(crate) preset_ring: Cell<Option<(u8, u8, u8)>>,
+    /// Пункт меню со слайдером яркости (view пересоздаётся при каждом открытии меню).
+    pub(crate) brightness_item: RefCell<Option<Retained<NSMenuItem>>>,
     pub(crate) settings_panel: RefCell<Option<SettingsPanel>>,
 
     // Обновление приложения.
@@ -82,6 +84,17 @@ define_class!(
             for event in events {
                 self.apply_event(event);
             }
+        }
+
+        // ── открытие меню: свежий слайдер яркости на каждую сессию ──
+        // Стоковый NSSlider в пункте меню может перманентно терять
+        // mouse-tracking в долгоживущем процессе (переоткрытие не лечит,
+        // лечит только рестарт); новый экземпляр view на каждое открытие
+        // гарантирует живой трекинг.
+        #[unsafe(method(menuWillOpenNotification:))]
+        fn menu_will_open_notification(&self, _note: &AnyObject) {
+            let mtm = MainThreadMarker::new().unwrap();
+            self.refresh_brightness_slider(mtm);
         }
 
         // ── действия меню ──
@@ -547,6 +560,17 @@ impl AppDelegate {
             NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
         status_item.setMenu(Some(&self.build_menu(mtm)));
         *self.ivars().status_item.borrow_mut() = Some(status_item);
+        // Пересоздавать слайдер яркости перед каждым показом меню.
+        let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+        let name = NSString::from_str("NSMenuWillOpenNotification");
+        unsafe {
+            center.addObserver_selector_name_object(
+                self,
+                sel!(menuWillOpenNotification:),
+                Some(&name),
+                None,
+            );
+        }
         self.update_ui();
     }
 }
