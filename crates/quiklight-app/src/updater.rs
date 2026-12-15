@@ -248,6 +248,11 @@ fn download_and_stage(
         .join("updates")
         .join(format!("v{major}.{minor}.{patch}"));
     fs::create_dir_all(&dir).map_err(|e| format!("Не удалось создать каталог обновления: {e}"))?;
+    // Кэш обновлений не должен копиться: старые версии и скрипты прошлых
+    // установок удаляем, текущую (загружаемую) не трогаем.
+    if let Some(updates_dir) = dir.parent() {
+        prune_old_updates(updates_dir, &dir);
+    }
 
     // Раньше архива мог быть скачан целиком — тогда sha256 сойдётся и качать
     // заново не нужно.
@@ -280,6 +285,27 @@ fn download_and_stage(
     let app = find_app(&unpacked).ok_or_else(|| "В архиве нет QuikLight.app".to_string())?;
     verify_staged(&app, manifest)?;
     Ok(app)
+}
+
+/// Убрать следы прошлых обновлений из каталога `updates/`: каталоги версий
+/// (v*) кроме `keep_dir` и скрипты установщиков apply*.sh. Ошибки игнорируем —
+/// чистка не должна ломать обновление.
+fn prune_old_updates(updates_dir: &Path, keep_dir: &Path) {
+    let Ok(entries) = fs::read_dir(updates_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if path == keep_dir {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("apply") && name.ends_with(".sh") {
+            let _ = fs::remove_file(&path);
+        } else if name.starts_with('v') && path.is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 /// Сертификат релизной подписи по умолчанию (`scripts/release.sh`).
@@ -404,6 +430,14 @@ pub fn install_and_relaunch(staged: &Path) -> Result<(), String> {
         .join(format!("apply-{}-{}.sh", std::process::id(), stamp));
     if let Some(parent) = script.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать каталог: {e}"))?;
+        // Старые скрипты/версии из кэша подчищаем и здесь (скрипт прошлого
+        // запуска мог завершиться аварийно и не удалить сам себя).
+        let keep_dir = staged
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(parent)
+            .to_path_buf();
+        prune_old_updates(parent, &keep_dir);
     }
     fs::write(&script, render_install_script())
         .map_err(|e| format!("Не удалось записать скрипт установки: {e}"))?;
@@ -438,8 +472,15 @@ STAGED="$2"
 TARGET="$3"
 LOG="$4"
 BACKUP="$TARGET.bak"
+UNPACKED_DIR="$(dirname "$STAGED")"
+VERSION_DIR="$(dirname "$UNPACKED_DIR")"
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
+
+# Лог не растёт бесконечно.
+if [ -f "$LOG" ] && [ "$(stat -f%z "$LOG" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    : > "$LOG"
+fi
 
 log "старт установки: PID $PID, $STAGED -> $TARGET"
 
@@ -452,12 +493,14 @@ done
 # Не дождались выхода приложения — отмена без касания бандла.
 if kill -0 "$PID" 2>/dev/null; then
     log "приложение не завершилось за 120 с — установка отменена, бандл не тронут"
+    rm -f "$0"
     exit 1
 fi
 
 # Повторная проверка подписи staged прямо перед заменой (TOCTOU).
 if ! /usr/bin/codesign --verify --deep --strict "$STAGED" 2>/dev/null; then
     log "подпись подготовленного бандла не прошла проверку — установка отменена"
+    rm -f "$0"
     exit 1
 fi
 
@@ -465,6 +508,8 @@ fi
 rm -rf "$BACKUP"
 if ! /usr/bin/ditto "$TARGET" "$BACKUP" || [ ! -d "$BACKUP/Contents" ]; then
     log "не удалось создать резервную копию — установка отменена, оригинал не тронут"
+    rm -rf "$BACKUP"
+    rm -f "$0"
     exit 1
 fi
 
@@ -486,7 +531,13 @@ else
         log "ОТКАТ НЕ УДАЛСЯ: рабочая копия сохранена в $BACKUP"
     fi
 fi
-rm -rf "$STAGED"
+
+# Чистка следов установки: staged-бандл, распаковка, скачанный zip,
+# каталог версии и сам скрипт.
+rm -rf "$STAGED" "$UNPACKED_DIR"
+rm -f "$VERSION_DIR/QuikLight.zip"
+rmdir "$VERSION_DIR" 2>/dev/null
+rm -f "$0"
 "#;
     SCRIPT.to_string()
 }
@@ -829,6 +880,97 @@ mod tests {
         assert!(script.contains("[ ! -d \"$BACKUP/Contents\" ]"));
         assert!(script.contains("установка отменена"));
         assert!(script.contains("ОТКАТ НЕ УДАЛСЯ"));
+        // Чистка следов: zip, распаковка и сам скрипт удаляются в конце.
+        assert!(script.contains("QuikLight.zip"));
+        assert!(script.contains("rm -f \"$0\""));
+    }
+
+    #[test]
+    fn prune_old_updates_keeps_only_current_version() {
+        let base =
+            std::env::temp_dir().join(format!("quiklight-prune-test-{}", std::process::id()));
+        let updates = base.join("updates");
+        let _ = fs::remove_dir_all(&base);
+        for name in ["v0.1.0", "v0.2.0", "v0.2.1"] {
+            fs::create_dir_all(updates.join(name)).expect("каталог версии");
+            fs::write(updates.join(name).join("QuikLight.zip"), b"zip").expect("zip");
+        }
+        fs::write(updates.join("apply.sh"), b"old").expect("скрипт");
+        fs::write(updates.join("apply-1-2.sh"), b"old").expect("скрипт");
+        fs::write(updates.join("keep.txt"), b"keep").expect("файл");
+
+        prune_old_updates(&updates, &updates.join("v0.2.1"));
+
+        assert!(updates.join("v0.2.1/QuikLight.zip").exists());
+        assert!(!updates.join("v0.1.0").exists());
+        assert!(!updates.join("v0.2.0").exists());
+        assert!(!updates.join("apply.sh").exists());
+        assert!(!updates.join("apply-1-2.sh").exists());
+        assert!(updates.join("keep.txt").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Сквозной запуск скрипта установки в песочнице: после успешной
+    /// установки не должно остаться ни zip, ни распаковки, ни скрипта.
+    #[test]
+    fn install_script_cleans_up_after_install() {
+        let base = std::env::temp_dir().join(format!(
+            "quiklight-install-cleanup-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let updates = base.join("updates");
+        let version_dir = updates.join("v9.9.9");
+        let staged = version_dir.join("unpacked/QuikLight.app");
+        let target = base.join("QuikLight.app");
+        for app in [&staged, &target] {
+            fs::create_dir_all(app.join("Contents/MacOS")).expect("каталоги бандла");
+            fs::write(
+                app.join("Contents/Info.plist"),
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict>\
+                 <key>CFBundleExecutable</key><string>dummy</string>\
+                 <key>CFBundleIdentifier</key><string>ru.quiklight.macos</string>\
+                 </dict></plist>",
+            )
+            .expect("plist");
+            fs::write(app.join("Contents/MacOS/dummy"), b"x").expect("бинарник");
+        }
+        fs::write(version_dir.join("QuikLight.zip"), b"zip").expect("zip");
+        // Маркер пишем ДО подписи: иначе повторная codesign-проверка в
+        // скрипте ожидаемо откажет на изменённом бандле.
+        fs::write(staged.join("Contents/MARKER"), b"new").expect("маркер staged");
+        // Staged должен проходить повторную codesign-проверку скрипта.
+        let sign = Command::new("/usr/bin/codesign")
+            .args(["--force", "--deep", "-s", "-"])
+            .arg(&staged)
+            .output()
+            .expect("codesign");
+        assert!(sign.status.success(), "ad-hoc подпись staged");
+
+        let script = updates.join("apply-test.sh");
+        fs::write(&script, render_install_script()).expect("скрипт");
+        let log = base.join("update.log");
+        // Уже завершённый процесс: скрипт не ждёт.
+        let mut child = Command::new("/usr/bin/true").spawn().expect("true");
+        let dead_pid = child.id();
+        let _ = child.wait();
+
+        let status = Command::new("/bin/sh")
+            .arg(&script)
+            .arg(dead_pid.to_string())
+            .arg(&staged)
+            .arg(&target)
+            .arg(&log)
+            .status()
+            .expect("запуск скрипта");
+        assert!(status.success(), "скрипт должен завершиться успешно");
+
+        // Установка применилась, мусор убран.
+        assert!(target.join("Contents/MARKER").exists());
+        assert!(!base.join("QuikLight.app.bak").exists());
+        assert!(!version_dir.exists(), "каталог версии должен быть удалён");
+        assert!(!script.exists(), "скрипт должен удалить сам себя");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
