@@ -4,13 +4,13 @@
 
 > Правило отбора: проекты малозвёздные (ниша узкая), но живы и свежие — не archived, есть коммиты в 2026. Для протокольной документации важна независимая верификация, а не популярность.
 
-> **Статус документа:** снимок на 2026-09, ссылки и активность репозиториев
-> повторно не проверялись. Источник истины по протоколу — `docs/PROTOCOL.md`.
+> **Статус документа:** снимок на 2026-12-15 (звёзды, даты push и доступность
+> ссылок сверены заново). Источник истины по протоколу — `docs/PROTOCOL.md`.
 
 ## 1. SyncRGB / OpenSyncLight — главный референс (Windows, Rust)
 
-- **SyncRGB**: https://github.com/Tonic-Jin/SyncRGB — 3⭐, MIT, Rust, обновляется (последний push авг 2026), не archived
-- **OpenSyncLight**: https://github.com/namethatidesire/OpenSyncLight — зеркало/форк SyncRGB (0⭐, идентичная структура, есть `src/bin/hid_probe.rs`)
+- **SyncRGB**: https://github.com/Tonic-Jin/SyncRGB — 4⭐, MIT, Rust, обновляется (последний push окт 2026), не archived
+- **OpenSyncLight**: https://github.com/namethatidesire/OpenSyncLight — зеркало/форк SyncRGB (0⭐, идентичная структура, есть `src/bin/hid_probe.rs`), не archived
 
 **Что брать:**
 - `src/device/protocol.rs` — RB/SC-пакеты, checksum, чанкинг, action-коды (самая чистая реализация)
@@ -22,7 +22,7 @@
 
 ## 2. quicklight-linux — самый детальный PROTOCOL.md (Linux, Python)
 
-- https://github.com/jrcn1991/quicklight-linux — 0⭐, Python 3.10+ + PyQt6, обновляется (авг 2026)
+- https://github.com/jrcn1991/app_quicklight-linux — 2⭐, Python 3.10+ + PyQt6, обновляется (авг 2026), не archived. Репозиторий переименован из `quicklight-linux` — старый URL `https://github.com/jrcn1991/quicklight-linux` ведёт редиректом сюда же
 
 **Что брать:**
 - `docs/PROTOCOL.md` — полная таблица действий (включая 137, 139, 145, 147, 149, 150, которых нет в SyncRGB), смещения ответа `readDeviceInfo`, эффекты (tipo 2/3), подводные камни (инвертированная скорость, старые прошивки без 0x97, повтор 4× при выключении)
@@ -33,7 +33,7 @@
 
 ## 3. quiklight-x11 (Linux, Rust + Python-ветка)
 
-- https://github.com/Kevinsillo/quiklight-x11 — 1⭐, Rust (есть ветка `python-version`), июнь 2026
+- https://github.com/Kevinsillo/quiklight-x11 — 1⭐, Rust (есть ветка `python-version`), июнь 2026, не archived, без лицензии
 
 **Что брать:**
 - Конфиг раскладки: `top=29, right=17, left=17` (63 LED) — стандарт для 27" ленты; подстройка под фактическое число LED
