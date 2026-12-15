@@ -69,14 +69,28 @@ pub fn parse_device_info(frame: &[u8]) -> Option<DeviceInfo> {
     if frame.len() < MIN_FRAME_LEN {
         return None;
     }
+    // Строгая проверка кадра ответа readDeviceInfo (action 130): маркер RB,
+    // action, size == длине (кадр уже обрезан parse_rb_response) и checksum.
+    // Без этого устаревший ack другой команды мог бы «распарситься» в
+    // фиктивный DeviceInfo с нулями.
+    if !frame.starts_with(b"RB") || frame[4] != 0x82 {
+        return None;
+    }
+    if frame[2] as usize != frame.len() || !crate::protocol::packet::verify_checksum(frame) {
+        return None;
+    }
+
+    // Явный ноль в поле числа LED — битый/чужой кадр, а не отсутствие поля.
+    let led_count = match frame.get(OFF_LED_COUNT) {
+        Some(&0) => return None,
+        Some(&v) => v,
+        None => DEFAULT_LED_COUNT,
+    };
 
     Some(DeviceInfo {
         device_id: tail_or_zero(frame, OFF_DEVICE_ID),
         screen_size: frame[OFF_SCREEN_SIZE],
-        led_count: frame
-            .get(OFF_LED_COUNT)
-            .copied()
-            .unwrap_or(DEFAULT_LED_COUNT),
+        led_count,
         uuid: tail_or_zero(frame, OFF_UUID),
         firmware: tail_or_zero(frame, OFF_FIRMWARE),
     })
@@ -140,6 +154,26 @@ mod tests {
     fn short_frame_returns_none() {
         assert!(parse_device_info(&[0x52, 0x42, 0x05]).is_none());
         assert!(parse_device_info(&[]).is_none());
+    }
+
+    #[test]
+    fn rejects_foreign_and_broken_frames() {
+        // Чужой action (0x87 яркость вместо 0x82): ack должен отклоняться.
+        let mut foreign = vec![0x52, 0x42, 0x07, 0x02, 0x87, 50];
+        let sum: u8 = foreign.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        foreign.push(sum);
+        assert!(parse_device_info(&foreign).is_none());
+
+        // Битый checksum.
+        let mut broken = rb_response(&[0u8; 19]);
+        let last = broken.len() - 1;
+        broken[last] ^= 0xFF;
+        assert!(parse_device_info(&broken).is_none());
+
+        // Явный ноль в числе LED при присутствующем поле — не валидный ответ.
+        let mut payload = vec![0u8; 19];
+        payload[6] = 0;
+        assert!(parse_device_info(&rb_response(&payload)).is_none());
     }
 
     #[test]
