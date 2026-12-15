@@ -16,13 +16,13 @@
 
 | Модуль | Ответственность |
 |---|---|
-| `color.rs` | `Rgb = (u8,u8,u8)` и HSV→RGB (общие утилиты) |
+| `color.rs` | `Rgb = (u8,u8,u8)`, HSV→RGB, `WireOrder` и калибровка цветов/payload (перестановка каналов + реверс ленты) |
 | `protocol/packet.rs` | `Frame`: RB (1-байт size) и SC (2-байт BE size), checksum, чанкинг в 64-байтные HID-отчёты |
 | `protocol/actions.rs` | Коды действий + типизированные команды (brightness, effect, section, turn_off, set_all_black) |
 | `hid/device.rs` | `Device`: поиск `1a86:fe07`, interface 0, `write_frame`, `write_with_response`, `turn_off_all` (0x97×4 + чёрный), `send_screen_sync`. Запись сериализуется через `&mut self` — отдельной очереди как объекта нет |
 | `hid/device_info.rs` | `DeviceInfo` + `parse_device_info`: смещения полей ответа `readDeviceInfo`; `DEFAULT_LED_COUNT = 63` — фолбэк, если панель ещё не ответила |
 | `sync/screen_capturer.rs` | `ScreenCapturer`: `SCScreenshotManager` → `CapturedFrame` (BGRA + pitch). Захват синхронный (локальный канал + `RcBlock`) и блокирует engine-поток до готовности кадра |
-| `sync/color_extractor.rs` | кадр → сетка → края → постобработка (гамма/насыщенность/light compression/сглаживание) |
+| `sync/color_extractor.rs` | кадр → сетка → края → постобработка (гамма/насыщенность/light compression/сглаживание, последним шагом — калибровка `wire_order`/`reversed`) |
 | `sync/led_mapper.rs` | края экрана → LED в порядке проводов; `EdgeLayout::default_for` |
 
 `mod.rs` в каждом модуле только реэкспортирует подмодули
@@ -42,11 +42,12 @@
 | `app.rs` | `AppDelegate` + `AppIvars`: состояние UI, действия меню (селекторы), `update_ui`, обработка событий потока |
 | `menu.rs` | Меню menu bar: переключатель «Подсветка», режимы, палитра пресетов, слайдер яркости |
 | `settings_window.rs` | `SettingsPanel` + окно настроек: создание контролов, применение, заполнение |
-| `ui.rs` | AppKit-хелперы: label/слайдер/степпер/чекбокс, кружок цвета, иконка menu bar, алерт |
+| `ui.rs` | AppKit-хелперы: label/слайдер/степпер/чекбокс/попап, кружок цвета, иконка menu bar, алерт |
 | `settings.rs` | `Settings` (Copy) + производные: эффективные LED/раскладка, интервал кадров, конфиг постобработки |
 | `engine.rs` | Фоновый поток: состояние, обработка `Command`, режимы (Off/Static/Effects/Sync/Fireplace), HID-запись, автопереподключение |
 | `updater.rs` | Самообновление: манифест `latest.json` из последнего GitHub-релиза, загрузка через `curl`, проверка sha256/подписи/идентификатора/версии/`min_macos`, подмена бандла helper-скриптом после выхода |
 | `effects/fireplace.rs` | Чистая математика «Камина»: высоты LED → цвет пламени → payload |
+| `effects/calibration.rs` | Чистая математика теста ориентации: LED 1–5 по очереди, затем первый LED каждой стороны → SC-payload |
 
 ## Поток данных
 
@@ -63,7 +64,7 @@
 ```
 
 - `Command`: `SetPower`, `SetMode`, `SetColor`, `SetBrightness`, `SetSettings`,
-  `SystemWillSleep`, `SystemDidWake`, `Quit`.
+  `RunCalibrationTest`, `SystemWillSleep`, `SystemDidWake`, `Quit`.
 - `WorkerEvent`: `DeviceChanged { connected, info }`, `ModeChanged`, `Error(String)`,
   `Update(UpdateEvent)`, `Exited`.
 - Непрерывные режимы тикают по таймауту `recv_timeout`; кадр screen sync —
@@ -88,6 +89,14 @@
   переотправляется. В статичных режимах наличие устройства опрашивается
   раз в секунду; при ошибках захвата экрана — бэкофф ~1 с и пересоздание
   захватчика.
+- Калибровка ленты (`Settings.wire_order`/`reversed`, QUIK-6) применяется
+  последним шагом перед отправкой: screen sync — в `ColorExtractor` после
+  сглаживания, статичный цвет и «Камин» — в движке тем же `WireOrder`.
+  Встроенных эффектов панели (action 133) не касается — цвета рисует прошивка.
+  Тест ориентации (`Command::RunCalibrationTest`) идёт машиной состояний в
+  движке поверх текущего режима: шаги из `effects/calibration` (LED 1–5, затем
+  начало каждой стороны) шлются SC-кадрами без калибровки, по завершении
+  прежний режим восстанавливается (при выключенной подсветке лента гаснет).
 - Жизненный цикл macOS (см. ADR-009): делегат подписан на
   `NSWorkspaceWillSleepNotification` / `NSWorkspaceDidWakeNotification` и шлёт
   engine `Command::SystemWillSleep` / `SystemDidWake`. Перед сном движок
