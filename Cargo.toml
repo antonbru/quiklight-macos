@@ -9,6 +9,7 @@ members = [
 [workspace.package]
 version = "0.2.3"
 edition = "2021"
+license = "MIT"
 
 [profile.release]
 opt-level = 3

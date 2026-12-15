@@ -18,15 +18,17 @@
 |---|---|
 | `color.rs` | `Rgb = (u8,u8,u8)` и HSV→RGB (общие утилиты) |
 | `protocol/packet.rs` | `Frame`: RB (1-байт size) и SC (2-байт BE size), checksum, чанкинг в 64-байтные HID-отчёты |
-| `protocol/actions.rs` | Коды действий + типизированные команды (brightness, effect, section, turn_off, set_all_black) |
+| `protocol/actions.rs` | Коды действий + типизированные команды (brightness, effect, dynamic speed, section, turn_off, set_all_black, read_device_info) |
 | `hid/device.rs` | `Device`: поиск `1a86:fe07`, interface 0, `write_frame`, `write_with_response`, `turn_off_all` (0x97×4 + чёрный), `send_screen_sync`. Запись сериализуется через `&mut self` — отдельной очереди как объекта нет |
 | `hid/device_info.rs` | `DeviceInfo` + `parse_device_info`: смещения полей ответа `readDeviceInfo`; `DEFAULT_LED_COUNT = 63` — фолбэк, если панель ещё не ответила |
 | `sync/screen_capturer.rs` | `ScreenCapturer`: `SCScreenshotManager` → `CapturedFrame` (BGRA + pitch). Захват синхронный (локальный канал + `RcBlock`) и блокирует engine-поток до готовности кадра |
 | `sync/color_extractor.rs` | кадр → сетка → края → постобработка (гамма/насыщенность/light compression/сглаживание) |
 | `sync/led_mapper.rs` | края экрана → LED в порядке проводов; `EdgeLayout::default_for` |
 
-`mod.rs` в каждом модуле только реэкспортирует подмодули
-(`color`, `protocol`, `hid`, `sync`, `effects`).
+В `quiklight-core` точками входа служит `lib.rs` (`color`, `protocol`, `hid`,
+`sync`); каждый `mod.rs` лишь объявляет свои подмодули. В `quiklight-app`
+аналогично: `main.rs` объявляет модули приложения, `effects/mod.rs` —
+`fireplace`.
 
 Инварианты ядра:
 
@@ -45,7 +47,7 @@
 | `ui.rs` | AppKit-хелперы: label/слайдер/степпер/чекбокс, кружок цвета, иконка menu bar, алерт |
 | `settings.rs` | `Settings` (Copy) + производные: эффективные LED/раскладка, интервал кадров, конфиг постобработки |
 | `engine.rs` | Фоновый поток: состояние, обработка `Command`, режимы (Off/Static/Effects/Sync/Fireplace), HID-запись, автопереподключение |
-| `updater.rs` | Самообновление: манифест `latest.json` из последнего GitHub-релиза, загрузка через `curl`, проверка sha256/подписи/идентификатора/версии/`min_macos`, подмена бандла helper-скриптом после выхода |
+| `updater.rs` | Самообновление: манифест `latest.json` из последнего GitHub-релиза (URL переопределяется `QUIKLIGHT_UPDATE_FEED`), загрузка через `curl`, проверки sha256, `codesign` с пином Authority, идентификатора, версии и `min_macos`/`LSMinimumSystemVersion` (fail-closed), подмена бандла helper-скриптом после выхода |
 | `effects/fireplace.rs` | Чистая математика «Камина»: высоты LED → цвет пламени → payload |
 
 ## Поток данных
@@ -69,7 +71,8 @@
 - Непрерывные режимы тикают по таймауту `recv_timeout`; кадр screen sync —
   `ScreenCapturer` → `ColorExtractor` → `EdgeLayout` → `Device::send_screen_sync`.
 - Выход: по `Command::Quit` движок гасит LED (если включено) и шлёт `Exited`;
-  UI ждёт это (максимум 2 с) и завершает приложение.
+  UI ждёт это (максимум 12 с — шаг захвата экрана может блокироваться
+  таймаутами 5–10 с) и завершает приложение.
 - Обновление: пункт меню → поток `updater` (`curl` манифеста и архива, проверки
   sha256, `codesign`, идентификатора и версии) → `WorkerEvent::Update` в тот же канал; установка —
   helper-скрипт, который ждёт выхода PID, подменяет `.app` с откатом при ошибке
@@ -113,7 +116,7 @@
 
 | Поле | Обязательно | Назначение |
 |---|---|---|
-| `version` | да | версия релиза (`0.2.0`); сравнивается с версией запущенного `.app` |
+| `version` | да | версия релиза (строка вида `X.Y.Z`, допустим ведущий `v`); сравнивается с версией запущенного `.app` |
 | `url` | да | прямая ссылка на `.zip` с `QuikLight.app` (`https://`, `http://`, `file://`) |
 | `sha256` | да | SHA-256 архива — 64 hex-символа |
 | `min_macos` | нет | минимальная macOS (`13.0`, `14.0`, …); если система старее, обновление отклоняется |
@@ -125,4 +128,6 @@
 математика «Камина», HSV и обновление (сравнение версий, разбор и валидация
 манифеста, синтаксис сгенерированного скрипта установки). Железо не требуется:
 `cargo test --workspace`; один модуль — `cargo test -p quiklight-core packet::`.
+Один e2e-тест updater’а (`e2e_local_feed_downloads_and_stages`) помечен
+`#[ignore]`: ему нужен локальный фид (`QUIKLIGHT_UPDATE_FEED`).
 

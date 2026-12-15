@@ -53,13 +53,7 @@ impl AppDelegate {
             stepper_row(&content, 1, 0.0, 0.0, 500.0, 160.0, 408.0, self, mtm);
 
         // Раскладка.
-        content.addSubview(&label(
-            "Раскладка (0 = авто 17/29/17)",
-            12.0,
-            374.0,
-            300.0,
-            mtm,
-        ));
+        content.addSubview(&label("Раскладка (0 = авто)", 12.0, 374.0, 300.0, mtm));
         let (top_field, top_stepper) =
             stepper_row(&content, 2, 29.0, 0.0, 200.0, 140.0, 340.0, self, mtm);
         let (left_field, left_stepper) =

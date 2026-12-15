@@ -12,8 +12,8 @@ pub struct Settings {
     /// Число LED ленты; **0 = авто** (брать из `readDeviceInfo`, запасной
     /// [`DEFAULT_LED_COUNT`]).
     pub led_count: u16,
-    /// Ручная раскладка по краям; если сумма 0 — автоматическая 17/29/17
-    /// под эффективное число LED (см. `EdgeLayout::default_for`).
+    /// Ручная раскладка по краям; если сумма 0 — автоматические пропорции
+    /// эталона 17/29/17 под эффективное число LED (см. `EdgeLayout::default_for`).
     pub layout: EdgeLayout,
     /// Частота screen sync, кадров/с (20..=60).
     pub fps: u8,

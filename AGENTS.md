@@ -30,7 +30,8 @@ cargo test --workspace                            # юнит-тесты, жел�
 cargo test -p quiklight-core packet::             # один модуль
 ```
 
-В `build_app.sh` режим — **первый** аргумент, `--sign` — вторым.
+В `build_app.sh` режим — **первый** аргумент (`--release` / `--debug` /
+`--skip-sign`, взаимоисключающие), `--sign` — вторым.
 
 Железо (панель подключена, официальный SyncLight закрыт):
 
@@ -47,7 +48,9 @@ cargo run -p quiklight-core --example sync_probe   # проверка SC-кан�
 - LED нумеруются **с 1**, `254` = «до конца ленты».
 - Скорость эффектов инвертируется: на устройство уходит `100 - slider`.
 - Число LED берётся из `readDeviceInfo`; `DEFAULT_LED_COUNT = 63` — фолбэк, у панели
-  владельца 51 LED (раскладка 17/29/17).
+  владельца 51 LED (авто-раскладка — пропорции эталона 17/29/17, т.е. 14/23/14).
+- Лицензия — MIT: файл `LICENSE` в корне и поле `license` в `[workspace.package]`
+  (крейты наследуют через `license.workspace = true`).
 - Версия — одна на всё: `[workspace.package]` в `Cargo.toml`; `build_app.sh`
   вписывает её в Info.plist, `release.sh` — в `latest.json`.
 - Иконка menu bar — template (только чёрный + альфа): мастер
@@ -60,13 +63,17 @@ cargo run -p quiklight-core --example sync_probe   # проверка SC-кан�
 
 ## Куда добавлять код
 
-- **Команда протокола** → `protocol/actions.rs` + типизированный билдер + тест с hex.
-- **Программный эффект** → `quiklight-app/src/effects/` + вариант `engine::Mode` +
-  пункт меню в `menu.rs`.
-- **Настройка** → поле в `settings.rs` + контрол в `settings_window.rs` +
-  проброс через `Command::SetSettings`.
-- **Поле манифеста обновления** → `updater.rs` (разбор и валидация) +
-  `scripts/release.sh` (запись в `latest.json`) + таблица в `docs/ARCHITECTURE.md`.
+- **Команда протокола** → `crates/quiklight-core/src/protocol/actions.rs` +
+  типизированный билдер + тест с hex.
+- **Программный эффект** → `crates/quiklight-app/src/effects/` + вариант
+  `engine::Mode` (`crates/quiklight-app/src/engine.rs`) + пункт меню в
+  `crates/quiklight-app/src/menu.rs`.
+- **Настройка** → поле в `crates/quiklight-app/src/settings.rs` + контрол в
+  `crates/quiklight-app/src/settings_window.rs` + проброс через
+  `Command::SetSettings`.
+- **Поле манифеста обновления** → `crates/quiklight-app/src/updater.rs`
+  (разбор и валидация) + `scripts/release.sh` (запись в `latest.json`) +
+  таблица в `docs/ARCHITECTURE.md`.
 - Подробности — в `docs/ARCHITECTURE.md`, раздел «Как расширять».
 
 ## Правила
