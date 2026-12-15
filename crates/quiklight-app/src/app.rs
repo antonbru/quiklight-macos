@@ -5,14 +5,15 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, SyncSender};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 
 use objc2_app_kit::{
     NSApplication, NSButton, NSControlStateValueOff, NSControlStateValueOn, NSMenuItem, NSSlider,
     NSStatusBar, NSStatusItem, NSStepper, NSSwitch, NSTextField, NSVariableStatusItemLength,
+    NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
-use objc2_foundation::{NSString, NSTimer};
+use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString, NSTimer};
 
 use crate::engine::{Command, Mode, WorkerEvent};
 use crate::menu::{PRESET_COLORS, TAG_EFFECT_FIREPLACE, TAG_MODE_STATIC, TAG_MODE_SYNC};
@@ -51,6 +52,9 @@ pub(crate) struct AppIvars {
     pub(crate) preset_ring: Cell<Option<(u8, u8, u8)>>,
     /// Пункт меню со слайдером яркости (view пересоздаётся при каждом открытии меню).
     pub(crate) brightness_item: RefCell<Option<Retained<NSMenuItem>>>,
+    /// Токен `NSActivity` против App Nap: `Some`, пока идёт стриминг кадров
+    /// (питание + Sync/Камин). См. `sync_streaming_activity`.
+    pub(crate) streaming_activity: RefCell<Option<Retained<ProtocolObject<dyn NSObjectProtocol>>>>,
     pub(crate) settings_panel: RefCell<Option<SettingsPanel>>,
 
     // Обновление приложения.
@@ -95,6 +99,17 @@ define_class!(
         fn menu_will_open_notification(&self, _note: &AnyObject) {
             let mtm = MainThreadMarker::new().unwrap();
             self.refresh_brightness_slider(mtm);
+        }
+
+        // ── сон/пробуждение системы (NSWorkspace) ──
+        #[unsafe(method(systemWillSleep:))]
+        fn system_will_sleep(&self, _note: &AnyObject) {
+            self.send(Command::SystemWillSleep);
+        }
+
+        #[unsafe(method(systemDidWake:))]
+        fn system_did_wake(&self, _note: &AnyObject) {
+            self.send(Command::SystemDidWake);
         }
 
         // ── действия меню ──
@@ -328,6 +343,31 @@ impl AppDelegate {
         let _ = self.ivars().cmd.borrow().send(cmd);
     }
 
+    /// Держать/отпустить `NSActivity` против App Nap по текущему состоянию UI:
+    /// пока идёт стриминг кадров (Sync/Камин), macOS не должна троттлить
+    /// таймеры и фоновый поток. Вызывается из `update_ui`, куда сходятся
+    /// все смены питания и режима.
+    fn sync_streaming_activity(&self) {
+        let streaming = streaming_needed(self.ivars().power.get(), self.ivars().mode.get());
+        let mut token = self.ivars().streaming_activity.borrow_mut();
+        if streaming && token.is_none() {
+            let reason = NSString::from_str("QuikLight: стриминг кадров на панель");
+            *token = Some(
+                NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+                    NSActivityOptions::UserInitiatedAllowingIdleSystemSleep
+                        | NSActivityOptions::LatencyCritical,
+                    &reason,
+                ),
+            );
+        } else if !streaming {
+            if let Some(active) = token.take() {
+                let process_info = NSProcessInfo::processInfo();
+                // SAFETY: токен получен от beginActivityWithOptions_reason выше.
+                unsafe { process_info.endActivity(&active) };
+            }
+        }
+    }
+
     // ── обновление приложения ──
 
     /// Титул и доступность пункта «Проверить обновление…».
@@ -552,6 +592,8 @@ impl AppDelegate {
                 btn.setImage(Some(&color_circle_image(*r, *g, *b, 16.0, on)));
             }
         }
+
+        self.sync_streaming_activity();
     }
 
     /// Построить menu bar: статус-пункт + меню.
@@ -571,6 +613,47 @@ impl AppDelegate {
                 None,
             );
         }
+        // Сон/пробуждение системы: движок ставит стриминг на паузу и при
+        // пробуждении переоткрывает панель с перечтением числа LED.
+        let workspace_center = NSWorkspace::sharedWorkspace().notificationCenter();
+        unsafe {
+            workspace_center.addObserver_selector_name_object(
+                self,
+                sel!(systemWillSleep:),
+                Some(NSWorkspaceWillSleepNotification),
+                None,
+            );
+            workspace_center.addObserver_selector_name_object(
+                self,
+                sel!(systemDidWake:),
+                Some(NSWorkspaceDidWakeNotification),
+                None,
+            );
+        }
         self.update_ui();
+    }
+}
+
+/// Нужна ли защита от App Nap: только пока фоновый поток непрерывно шлёт
+/// кадры (Sync/Камин при включённом питании). В статике и аппаратных
+/// эффектах шлёт сама панель — периодической работы у приложения нет.
+fn streaming_needed(power: bool, mode: Mode) -> bool {
+    power && matches!(mode, Mode::Sync | Mode::Fireplace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_nap_assertion_only_while_streaming() {
+        for mode in [Mode::Sync, Mode::Fireplace] {
+            assert!(streaming_needed(true, mode), "{mode:?} при питании");
+            assert!(!streaming_needed(false, mode), "{mode:?} без питания");
+        }
+        for mode in [Mode::Off, Mode::Static, Mode::Effects(2, 0)] {
+            assert!(!streaming_needed(true, mode), "{mode:?} не стримит");
+            assert!(!streaming_needed(false, mode), "{mode:?} не стримит");
+        }
     }
 }
