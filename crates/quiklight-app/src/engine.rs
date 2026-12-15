@@ -130,8 +130,6 @@ struct State {
 /// Состояние идущего теста ориентации.
 struct CalibrationTest {
     steps: Vec<crate::effects::calibration::CalibrationStep>,
-    /// Число LED в payload (заморожено на старте: раскладка посреди теста не меняется).
-    total: usize,
     /// Индекс следующего шага к показу.
     index: usize,
     /// Момент, когда текущий шаг можно сменить.
@@ -682,7 +680,6 @@ fn start_calibration(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
     state.reapply_pending = false;
     state.calibration = Some(CalibrationTest {
         steps,
-        total: layout.total() as usize,
         index: 0,
         deadline: Instant::now(),
     });
@@ -704,13 +701,17 @@ fn calibration_step(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
         return;
     }
     let step = cal.steps[cal.index];
-    let payload = crate::effects::calibration::frame_payload(cal.total, &step);
+    // RB-секции, а не SC-payload: шаг не зависит от известного числа LED
+    // (SC-кадр чужой длины панель отбрасывает целиком — см. calibration.rs).
+    let groups = crate::effects::calibration::section_groups(&step);
 
     // `Err(None)` — устройства нет (переподключение в троттлинге/нет панели),
     // `Err(Some(e))` — запись упала. Borrow устройства отпускаем до `device_lost`.
     let sent: Result<(), Option<DeviceError>> =
         if let Some(device) = device_or_reconnect(state, events_tx) {
-            device.send_screen_sync(&payload).map_err(Some)
+            let id = device.next_session_id();
+            let frame = set_section_led(id, &groups);
+            device.write_frame(&frame).map_err(Some)
         } else {
             Err(None)
         };

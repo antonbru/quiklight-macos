@@ -9,9 +9,17 @@
 //! 2. Первый LED каждой стороны белым (800 мс) — сверка с раскладкой:
 //!    лево = LED 1, верх = 1+left, право = 1+left+top, низ = …+right.
 //!
-//! Белый цвет инвариантен к перестановке каналов, а индекс в payload —
-//! физический номер LED, поэтому тест не применяет калибровку
-//! (`wire_order`/`reversed`): он показывает железо как есть.
+//! Белый цвет инвариантен к перестановке каналов, а адрес шага — физический
+//! номер LED, поэтому тест не применяет калибровку (`wire_order`/`reversed`):
+//! он показывает железо как есть.
+//!
+//! Кадры теста — RB `setSectionLED` (вся лента чёрным + один LED), а не
+//! SC-payload: RB не зависит от известного числа LED. Важно, когда
+//! `readDeviceInfo` не ответил и эффективная раскладка уехала на фолбэк
+//! (63 LED): SC-кадр чужой длины панель отбрасывает целиком (проверено на
+//! железе, QUIK-6), а секции по номерам работают при любом числе LED.
+//! Адрес в протоколе — `u8`, а 254 = «до конца ленты», поэтому шаги
+//! ограничиваются LED 1..=254.
 
 use std::time::Duration;
 
@@ -34,6 +42,10 @@ pub const FIRST_LEDS_HOLD: Duration = Duration::from_millis(600);
 /// Длительность шага фазы «начало каждой стороны».
 pub const SIDE_HOLD: Duration = Duration::from_millis(800);
 
+/// Последний 0-based индекс LED, адресуемый RB-секцией: номер LED — `u8`,
+/// а 254 зарезервирован под «до конца ленты» (`LED_END`).
+pub const MAX_LED_INDEX: usize = 253;
+
 /// Шаги теста для раскладки: LED 1–5, затем первый LED каждой стороны
 /// с ненулевой длиной. Пустая раскладка → пустой список.
 pub fn steps(layout: &EdgeLayout) -> Vec<CalibrationStep> {
@@ -50,7 +62,10 @@ pub fn steps(layout: &EdgeLayout) -> Vec<CalibrationStep> {
             hold: FIRST_LEDS_HOLD,
         });
     }
-    for start in side_starts(layout) {
+    for start in side_starts(layout)
+        .into_iter()
+        .filter(|&i| i <= MAX_LED_INDEX)
+    {
         out.push(CalibrationStep {
             led_index: start,
             color: white,
@@ -74,15 +89,16 @@ pub fn side_starts(layout: &EdgeLayout) -> Vec<usize> {
     out
 }
 
-/// Payload шага: вся лента чёрная, кроме целевого LED.
-// Как SC-payload (`[R,G,B, ...]`), адрес — индекс тройки, поэтому шаг
-// работает при любом числе LED (RB setSectionLED ограничен адресом u8).
-pub fn frame_payload(total: usize, step: &CalibrationStep) -> Vec<u8> {
-    let mut payload = vec![0u8; total.saturating_mul(3)];
-    if let Some(triple) = payload.get_mut(step.led_index * 3..step.led_index * 3 + 3) {
-        triple.copy_from_slice(&[step.color.0, step.color.1, step.color.2]);
-    }
-    payload
+/// Группы шага для `setSectionLED`: вся лента чёрным, затем целевой LED
+/// своим цветом. Порядок групп в payload — как в примерах протокола
+/// (сначала погасить, потом зажечь), одним кадром.
+pub fn section_groups(step: &CalibrationStep) -> [(u8, u8, u8, u8, u8); 2] {
+    debug_assert!(step.led_index <= MAX_LED_INDEX);
+    let led = (step.led_index + 1).min(MAX_LED_INDEX + 1) as u8;
+    [
+        (1, 0, 0, 0, quiklight_core::protocol::actions::LED_END),
+        (led, step.color.0, step.color.1, step.color.2, led),
+    ]
 }
 
 #[cfg(test)]
@@ -128,19 +144,25 @@ mod tests {
     }
 
     #[test]
-    fn frame_payload_lights_only_one_led() {
+    fn section_groups_black_all_then_one_led() {
+        // Шаг LED index=2 (номер LED 3): сначала всё чёрным, потом один белый.
         let step = CalibrationStep {
             led_index: 2,
             color: (255, 255, 255),
             hold: SIDE_HOLD,
         };
-        let payload = frame_payload(4, &step);
-        assert_eq!(payload, vec![0, 0, 0, 0, 0, 0, 255, 255, 255, 0, 0, 0]);
-        // Индекс за пределами ленты не паникует.
-        let far = CalibrationStep {
-            led_index: 99,
-            ..step
-        };
-        assert_eq!(frame_payload(2, &far), vec![0u8; 6]);
+        assert_eq!(
+            section_groups(&step),
+            [(1, 0, 0, 0, 254), (3, 255, 255, 255, 3)]
+        );
+    }
+
+    #[test]
+    fn steps_skip_sides_beyond_addressable_range() {
+        // Ручная раскладка на 300 LED: начало правой стороны (индекс 300)
+        // RB-секцией не адресовать — шаг пропускается, остальные на месте.
+        let s = steps(&layout(0, 300, 10, 0));
+        let indices: Vec<usize> = s.iter().map(|st| st.led_index).collect();
+        assert_eq!(indices, vec![0, 1, 2, 3, 4, 0]);
     }
 }
