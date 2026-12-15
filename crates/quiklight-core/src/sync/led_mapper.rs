@@ -20,7 +20,10 @@ pub struct EdgeLayout {
 impl EdgeLayout {
     /// Полное число LED ленты.
     pub fn total(&self) -> u16 {
-        self.left + self.top + self.right + self.bottom
+        self.left
+            .saturating_add(self.top)
+            .saturating_add(self.right)
+            .saturating_add(self.bottom)
     }
 
     /// Раскладка по умолчанию под фактическое число LED: сохраняет пропорции
@@ -39,29 +42,42 @@ impl EdgeLayout {
             };
         }
         // Эталон: 17 лево, 29 верх, 17 право (всего 63).
-        let mut layout = Self {
-            left: (led_count * 17 / 63).max(1),
-            top: (led_count * 29 / 63).max(1),
-            right: (led_count * 17 / 63).max(1),
-            bottom: 0,
-        };
-        // Остаток от целочисленного деления — по одному LED на сторону по кругу.
-        let mut remainder = led_count as i64 - layout.total() as i64;
-        while remainder > 0 {
-            if layout.left > 0 {
-                layout.left += 1;
-                remainder -= 1;
-            }
-            if remainder > 0 && layout.top > 0 {
-                layout.top += 1;
-                remainder -= 1;
-            }
-            if remainder > 0 && layout.right > 0 {
-                layout.right += 1;
-                remainder -= 1;
-            }
+        // Метод наибольших остатков: базовые доли + по одному LED сторонам
+        // с наибольшими дробными остатками. Гарантирует сумму == led_count
+        // и для малых значений (1, 2), где старый max(1) по трём сторонам
+        // давал total=3 при led_count=1|2.
+        let weights = [17u32, 29, 17];
+        let total_w = 63u32;
+        let mut vals = [0u32; 3];
+        let mut frac = [0u32; 3];
+        for i in 0..3 {
+            let num = u32::from(led_count) * weights[i];
+            vals[i] = num / total_w;
+            frac[i] = num % total_w;
         }
-        layout
+        let mut remainder = u32::from(led_count) - vals.iter().sum::<u32>();
+        let mut bumped = [false; 3];
+        while remainder > 0 {
+            let mut best: Option<usize> = None;
+            for i in 0..3 {
+                if bumped[i] {
+                    continue;
+                }
+                if best.is_none_or(|b| frac[i] > frac[b]) {
+                    best = Some(i);
+                }
+            }
+            let Some(i) = best else { break };
+            vals[i] += 1;
+            bumped[i] = true;
+            remainder -= 1;
+        }
+        Self {
+            left: vals[0] as u16,
+            top: vals[1] as u16,
+            right: vals[2] as u16,
+            bottom: 0,
+        }
     }
 }
 
@@ -169,6 +185,17 @@ mod tests {
         assert!((23..=24).contains(&l.top), "top={}", l.top);
         assert!((13..=14).contains(&l.right), "right={}", l.right);
         assert_eq!(l.left + l.top + l.right, 51);
+    }
+
+    #[test]
+    fn default_layout_small_counts_sum_exactly() {
+        // Малые led_count: сумма обязана совпадать с запрошенной (инвариант документирован выше).
+        assert_eq!(EdgeLayout::default_for(1).total(), 1);
+        assert_eq!(EdgeLayout::default_for(2).total(), 2);
+        assert_eq!(EdgeLayout::default_for(3).total(), 3);
+        for n in 0..=200u16 {
+            assert_eq!(EdgeLayout::default_for(n).total(), n, "n={n}");
+        }
     }
 
     #[test]

@@ -58,7 +58,7 @@ pub fn capture_grid(
     let cell_h = height / rows;
     let step = 4u32.max(cell_w / 8).max(cell_h / 8).max(1);
 
-    let mut grid = Vec::with_capacity((cols * rows) as usize);
+    let mut grid = Vec::with_capacity(cols as usize * rows as usize);
 
     for row in 0..rows {
         for col in 0..cols {
@@ -76,7 +76,7 @@ pub fn capture_grid(
             while y < y1 {
                 let mut x = x0;
                 while x < x1 {
-                    let offset = (y * pitch + x * 4) as usize;
+                    let offset = y as usize * pitch as usize + x as usize * 4;
                     if offset + 2 < data.len() {
                         b_sum += data[offset] as u64;
                         g_sum += data[offset + 1] as u64;
@@ -113,13 +113,21 @@ fn row(grid: &[Rgb], cols: u32, r: u32) -> &[Rgb] {
 /// Возвращает цвета в «экранном» порядке (см. `led_mapper::EdgeColors`):
 /// лево/право сверху вниз, верх/низ слева направо.
 pub fn extract_border_colors(grid: &[Rgb], cols: u32, rows: u32) -> EdgeColors {
+    let empty = || EdgeColors {
+        left: vec![],
+        top: vec![],
+        right: vec![],
+        bottom: vec![],
+    };
     if grid.is_empty() || cols == 0 || rows == 0 {
-        return EdgeColors {
-            left: vec![],
-            top: vec![],
-            right: vec![],
-            bottom: vec![],
-        };
+        return empty();
+    }
+    // Укороченная сетка — пустые края вместо паники на срезе (публичный API).
+    let Some(expected) = (cols as usize).checked_mul(rows as usize) else {
+        return empty();
+    };
+    if grid.len() < expected {
+        return empty();
     }
 
     // Верх: строка 0; если вся чёрная — строка 1.
@@ -299,6 +307,8 @@ impl ColorExtractor {
 
     pub fn set_config(&mut self, config: PostProcessConfig) {
         self.config = config;
+        // Старые кадры усреднялись со старым конфигом — не смешиваем с новыми.
+        self.history.clear();
     }
 
     /// Полный конвейер: BGRA-кадр → цвета LED в порядке проводов.
@@ -337,12 +347,18 @@ impl ColorExtractor {
 
         // Временно́е сглаживание.
         if self.config.smoothing {
+            // Раскладка/число LED сменились — старая история другой длины
+            // иначе отравит усреднение на SMOOTHING_FRAMES кадров.
+            if self.history.iter().any(|f| f.len() != processed.len()) {
+                self.history.clear();
+            }
             self.history.push_back(processed);
             if self.history.len() > SMOOTHING_FRAMES {
                 self.history.pop_front();
             }
             self.averaged()
         } else {
+            self.history.clear();
             processed
         }
     }
@@ -361,18 +377,17 @@ impl ColorExtractor {
                 let mut r = 0u32;
                 let mut g = 0u32;
                 let mut b = 0u32;
+                let mut count = 0u32;
                 for frame in &self.history {
                     if i < frame.len() {
                         r += frame[i].0 as u32;
                         g += frame[i].1 as u32;
                         b += frame[i].2 as u32;
+                        count += 1;
                     }
                 }
-                (
-                    (r / n as u32) as u8,
-                    (g / n as u32) as u8,
-                    (b / n as u32) as u8,
-                )
+                let count = count.max(1);
+                ((r / count) as u8, (g / count) as u8, (b / count) as u8)
             })
             .collect()
     }
@@ -454,6 +469,40 @@ mod tests {
         // Левый/правый края: строка 0 — чёрная, но fallback для них не делаем (как SyncRGB).
         assert_eq!(edges.left[0], (0, 0, 0));
         assert_eq!(edges.right[0], (0, 0, 0));
+    }
+
+    #[test]
+    fn border_colors_short_grid_is_empty_not_panic() {
+        // Укороченная сетка (3 цвета при cols*rows=9) — пустые края, без паники на срезе.
+        let grid = vec![(255, 255, 255); 3];
+        let edges = extract_border_colors(&grid, 3, 3);
+        assert!(edges.is_empty());
+    }
+
+    #[test]
+    fn smoothing_history_reset_on_layout_change() {
+        // После смены числа LED история не должна отдавать кадры старой длины.
+        let mut ex = ColorExtractor::new(PostProcessConfig::default());
+        let (w, h) = (320u32, 180u32);
+        let red = solid_frame(w, h, (255, 0, 0));
+        let blue = solid_frame(w, h, (0, 0, 255));
+        let layout2 = EdgeLayout {
+            left: 2,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let layout3 = EdgeLayout {
+            left: 3,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        ex.extract(&red, w * 4, w, h, &layout2);
+        ex.extract(&red, w * 4, w, h, &layout2);
+        let out = ex.extract(&blue, w * 4, w, h, &layout3);
+        assert_eq!(out.len(), 3);
+        assert!(out.iter().all(|c| *c == (0, 0, 255)), "got {out:?}");
     }
 
     #[test]

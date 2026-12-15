@@ -62,10 +62,8 @@ pub fn turn_off(id: u8) -> Vec<u8> {
 /// Аргумент `brightness` — **0..100**. Протокол не принимает значения больше 100;
 /// минимум в SyncRGB ограничен 5, но панель принимает 0..100.
 pub fn set_brightness(id: u8, brightness: u8) -> Vec<u8> {
-    assert!(
-        brightness <= 100,
-        "яркость должна быть в 0..100, получено {brightness}"
-    );
+    // Значение больше 100 протокол не принимает — клампим на границе API.
+    let brightness = brightness.min(100);
     rb_frame(id, action::SET_BRIGHTNESS, &[brightness]).with_checksum()
 }
 
@@ -81,11 +79,9 @@ pub fn set_led_effect(id: u8, effect_type: u8, index: u8) -> Vec<u8> {
 ///
 /// Принимает «пользовательскую» скорость 0..100 и сам инвертирует.
 pub fn set_dynamic_speed(id: u8, user_speed: u8) -> Vec<u8> {
-    assert!(
-        user_speed <= 100,
-        "скорость должна быть в 0..100, получено {user_speed}"
-    );
-    let device_speed = 100_u8.saturating_sub(user_speed);
+    // На устройство уходит 100 - slider, но протокол принимает только 5..=100.
+    let user_speed = user_speed.min(100);
+    let device_speed = (100_u8 - user_speed).clamp(5, 100);
     rb_frame(id, action::SET_DYNAMIC_SPEED, &[device_speed]).with_checksum()
 }
 
@@ -100,13 +96,21 @@ pub fn read_device_info(id: u8) -> Vec<u8> {
 /// LED нумеруются с 1; `led_конец == 254` значит «до конца ленты».
 pub fn section_led_payload(groups: &[(u8, u8, u8, u8, u8)]) -> Vec<u8> {
     assert!(
+        !groups.is_empty(),
+        "setSectionLED требует хотя бы одну группу"
+    );
+    assert!(
         groups.len() <= 49,
         "кадр ≤ 255 байт → максимум ~49 групп, получено {}",
         groups.len()
     );
     let mut payload = Vec::with_capacity(groups.len() * 5);
     for &(start, r, g, b, end) in groups {
-        debug_assert!(start >= 1, "LED нумеруются с 1");
+        assert!(start >= 1, "LED нумеруются с 1, получено {start}");
+        assert!(
+            end == LED_END || end >= start,
+            "конец группы ({end}) должен быть 254 или не раньше начала ({start})"
+        );
         payload.extend_from_slice(&[start, r, g, b, end]);
     }
     payload
@@ -162,6 +166,34 @@ mod tests {
         // Пользовательская скорость 30 → устройству 70.
         let frame = set_dynamic_speed(2, 30);
         assert_eq!(&frame[..6], &[0x52, 0x42, 0x07, 0x02, 0x8A, 70]);
+    }
+
+    #[test]
+    fn brightness_clamped_to_protocol_range() {
+        // 101+ от вызывающего не должно паниковать: значение клампится к 100.
+        let frame = set_brightness(2, 250);
+        assert_eq!(frame[5], 100);
+    }
+
+    #[test]
+    fn speed_clamped_to_protocol_range() {
+        // Пользовательские 96..=100 раньше давали устройству 0..=4 (ниже диапазона 5..100).
+        let frame = set_dynamic_speed(2, 100);
+        assert_eq!(frame[5], 5);
+        let frame = set_dynamic_speed(2, 250);
+        assert_eq!(frame[5], 5);
+    }
+
+    #[test]
+    #[should_panic(expected = "LED нумеруются с 1")]
+    fn section_start_zero_panics() {
+        let _ = set_section_led(2, &[(0, 255, 0, 0, LED_END)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "хотя бы одну группу")]
+    fn section_empty_panics() {
+        let _ = set_section_led(2, &[]);
     }
 
     #[test]
