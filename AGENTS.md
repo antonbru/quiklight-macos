@@ -53,7 +53,9 @@ cargo run -p quiklight-core --example sync_probe   # проверка SC-кан�
 - Иконка menu bar — template (только чёрный + альфа): мастер
   `assets/icons/menubar.svg`, растры — только через `scripts/build_icons.sh`.
 - Обновление ставится только из `.app`: до подмены проверяются sha256 из
-  манифеста, `codesign`, `CFBundleIdentifier` и версия; устройство не трогается.
+  манифеста, `codesign` с пином Authority (текущий сертификат или релизный
+  «QuikLight Dev»; ad-hoc staged отклоняется), `CFBundleIdentifier`, версия
+  и `min_macos`/`LSMinimumSystemVersion` (fail-closed); устройство не трогается.
 - Правка протокола = правка `docs/PROTOCOL.md` + hex-векторов в тестах.
 
 ## Куда добавлять код

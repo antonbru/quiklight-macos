@@ -227,6 +227,16 @@ mod tests {
     }
 
     #[test]
+    fn sc_frame_hex_vector() {
+        // Эталон из docs/PROTOCOL.md: payload 10×0x01, id=2, size=0x0011, checksum 0x33.
+        let frame = sc_frame(2, 0x80, &[1u8; 10]).with_checksum();
+        let mut expected = vec![0x53, 0x43, 0x00, 0x11, 0x02, 0x80];
+        expected.extend_from_slice(&[1u8; 10]);
+        expected.push(0x33);
+        assert_eq!(frame, expected);
+    }
+
+    #[test]
     fn checksum_detects_corruption() {
         let mut frame = rb_frame(2, 0x87, &[50]).with_checksum();
         assert!(verify_checksum(&frame));
