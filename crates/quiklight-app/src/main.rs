@@ -65,6 +65,7 @@ fn main() {
             fireplace_item: RefCell::new(None),
             preset_items: RefCell::new(Vec::new()),
             preset_ring: Cell::new(None),
+            brightness_item: RefCell::new(None),
             settings_panel: RefCell::new(None),
             updater_events: RefCell::new(evt_tx_updater),
             check_update_item: RefCell::new(None),

@@ -1,12 +1,14 @@
 //! Меню menu bar: режимы, палитра пресетов, яркость, настройки, выход.
 
+use std::cell::Cell;
+
 use objc2::rc::Retained;
 use objc2::runtime::Sel;
-use objc2::{sel, DefinedClass, MainThreadMarker};
+use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSButton, NSButtonType, NSCellImagePosition, NSControlStateValueOff,
-    NSImageScaling, NSMenu, NSMenuItem, NSSlider, NSSwitch, NSView,
+    NSEvent, NSImageScaling, NSMenu, NSMenuItem, NSSlider, NSSwitch, NSView,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
@@ -37,7 +39,121 @@ pub(crate) const PRESET_COLORS: &[(&str, u8, u8, u8)] = &[
     ("Пурпурный", 255, 60, 255),
 ];
 
+/// Ивары [`BrightnessSliderView`].
+pub(crate) struct BrightnessSliderIvars {
+    /// Идёт ли сейчас перетаскивание ползунка.
+    dragging: Cell<bool>,
+}
+
+define_class!(
+    #[unsafe(super(NSSlider))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "QuikLightBrightnessSliderView"]
+    #[ivars = BrightnessSliderIvars]
+    pub(crate) struct BrightnessSliderView;
+
+    impl BrightnessSliderView {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            self.ivars().dragging.set(true);
+            self.track(event);
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            if self.ivars().dragging.get() {
+                self.track(event);
+            }
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, event: &NSEvent) {
+            if self.ivars().dragging.get() {
+                self.track(event);
+            }
+            self.ivars().dragging.set(false);
+        }
+    }
+);
+
+impl BrightnessSliderView {
+    /// Конструктор: аллокация + инициализация ivars + super init.
+    fn new_slider(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(BrightnessSliderIvars {
+            dragging: Cell::new(false),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    /// Пересчитать значение по позиции мыши и отправить action, как это
+    /// делает обычный трекинг NSSlider при continuous=true.
+    fn track(&self, event: &NSEvent) {
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        let bounds = self.bounds();
+        let mut track = bounds;
+        if let Some(cell) = self.cell() {
+            let rect: objc2_foundation::NSRect = unsafe { msg_send![&*cell, trackRect] };
+            if rect.size.width > 0.0 && rect.size.width <= bounds.size.width {
+                track = rect;
+            }
+        }
+        let fraction = slider_fraction(point.x, track.origin.x, track.size.width);
+        let v = self.minValue() + fraction * (self.maxValue() - self.minValue());
+        self.setDoubleValue(v);
+        let target = self.target();
+        unsafe {
+            self.sendAction_to(self.action(), target.as_deref());
+        }
+    }
+}
+
+/// Доля трека слайдера по координате X (с клампом в 0..1).
+fn slider_fraction(point_x: f64, track_x: f64, track_w: f64) -> f64 {
+    if track_w > 0.0 {
+        ((point_x - track_x) / track_w).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 impl AppDelegate {
+    /// Новый экземпляр слайдера яркости с собственным mouse-tracking.
+    ///
+    /// Стоковый `NSSlider` как view пункта `NSMenu` в долгоживущем процессе
+    /// может перманентно терять перетаскивание мышью (cell.trackMouse
+    /// конфликтует с tracking-циклом меню и обновлениями пунктов на тиках
+    /// таймера; лечится только рестартом приложения). Подкласс ведёт трекинг
+    /// сам в mouseDown/mouseDragged/mouseUp, а отрисовку и accessibility
+    /// по-прежнему даёт NSSlider. Плюс view пересоздаётся при каждом
+    /// открытии меню (см. refresh_brightness_slider).
+    pub(crate) fn make_brightness_slider(
+        &self,
+        mtm: MainThreadMarker,
+    ) -> Retained<BrightnessSliderView> {
+        const SLIDER_WIDTH: f64 = 300.0;
+        let slider = BrightnessSliderView::new_slider(mtm);
+        slider.setFrame(NSRect::new(
+            NSPoint::new(0.0, 2.0),
+            NSSize::new(SLIDER_WIDTH, 24.0),
+        ));
+        // Если AppKit растянет view пункта до ширины меню — тянемся вместе с ним.
+        slider.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+        slider.setMinValue(0.0);
+        slider.setMaxValue(100.0);
+        slider.setDoubleValue(f64::from(self.ivars().brightness.get()));
+        slider.setContinuous(true);
+        control_action(&slider, self, sel!(brightnessChanged:));
+        slider
+    }
+
+    /// Свежий слайдер яркости в пункт меню (вызывается при открытии меню).
+    pub(crate) fn refresh_brightness_slider(&self, mtm: MainThreadMarker) {
+        if let Some(item) = self.ivars().brightness_item.borrow().clone() {
+            let slider = self.make_brightness_slider(mtm);
+            item.setView(Some(&slider));
+        }
+    }
+
     pub(crate) fn build_menu(&self, mtm: MainThreadMarker) -> Retained<NSMenu> {
         let menu = NSMenu::new(mtm);
 
@@ -134,23 +250,13 @@ impl AppDelegate {
 
         // Яркость — слайдер внутри пункта меню во всю ширину.
         // Слайдер должен быть самим view пункта: в контейнере меню перехватывает
-        // перетаскивание, и ползунок не двигается.
-        const SLIDER_WIDTH: f64 = 300.0;
+        // перетаскивание, и ползунок не двигается. Экземпляр дерева — подкласс
+        // с собственным трекингом (см. make_brightness_slider).
         let brightness_item = NSMenuItem::new(mtm);
-        let slider = NSSlider::new(mtm);
-        slider.setFrame(NSRect::new(
-            NSPoint::new(0.0, 2.0),
-            NSSize::new(SLIDER_WIDTH, 24.0),
-        ));
-        // Если AppKit растянет view пункта до ширины меню — тянемся вместе с ним.
-        slider.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
-        slider.setMinValue(0.0);
-        slider.setMaxValue(100.0);
-        slider.setDoubleValue(f64::from(self.ivars().brightness.get()));
-        slider.setContinuous(true);
-        control_action(&slider, self, sel!(brightnessChanged:));
+        let slider = self.make_brightness_slider(mtm);
         brightness_item.setView(Some(&slider));
         menu.addItem(&brightness_item);
+        *self.ivars().brightness_item.borrow_mut() = Some(brightness_item);
 
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 
@@ -237,4 +343,17 @@ pub(crate) fn preset_palette_row(
     let item = NSMenuItem::new(mtm);
     item.setView(Some(&view));
     (item, buttons)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slider_fraction;
+
+    #[test]
+    fn slider_fraction_clamps() {
+        assert_eq!(slider_fraction(150.0, 100.0, 100.0), 0.5);
+        assert_eq!(slider_fraction(50.0, 100.0, 100.0), 0.0);
+        assert_eq!(slider_fraction(250.0, 100.0, 100.0), 1.0);
+        assert_eq!(slider_fraction(150.0, 100.0, 0.0), 0.0);
+    }
 }
