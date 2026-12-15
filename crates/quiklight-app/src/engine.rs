@@ -47,6 +47,11 @@ pub enum Command {
     SetBrightness(u8),
     /// Обновить настройки.
     SetSettings(Settings),
+    /// Система уходит в сон: движок встаёт на паузу (LED не гасим).
+    SystemWillSleep,
+    /// Система проснулась: переоткрыть устройство, перечитать число LED
+    /// и повторно применить режим.
+    SystemDidWake,
     /// Завершить работу (при выходе погасить LED, если настроено).
     Quit,
 }
@@ -105,6 +110,12 @@ struct State {
     fireplace_start: Instant,
     capturer: Option<ScreenCapturer>,
     extractor: ColorExtractor,
+    /// Система спит: шаги стриминга и опрос USB пропущены до пробуждения.
+    suspended: bool,
+    /// Режим нужно повторно применить после (пере)подключения панели:
+    /// ставится при потере устройства и при пробуждении, снимается
+    /// после успешного применения (или если режим самодостаточен).
+    reapply_pending: bool,
     /// Ошибка screen sync уже показана пользователю (не спамить).
     sync_error_reported: bool,
     /// Момент, раньше которого не повторяем захват после ошибки (бэкофф ~1 с).
@@ -124,6 +135,8 @@ fn run(cmd_rx: Receiver<Command>, events_tx: SyncSender<WorkerEvent>) {
         fireplace_start: Instant::now(),
         capturer: None,
         extractor: ColorExtractor::new(Settings::default().postprocess()),
+        suspended: false,
+        reapply_pending: false,
         sync_error_reported: false,
         capture_retry_at: Instant::now(),
     };
@@ -145,8 +158,14 @@ fn run(cmd_rx: Receiver<Command>, events_tx: SyncSender<WorkerEvent>) {
                 if !handle_command(&mut state, cmd, &events_tx) {
                     break; // Quit
                 }
+                maybe_reapply(&mut state, &events_tx);
             }
             Err(RecvTimeoutError::Timeout) => {
+                // Пока система спит, ничего не делаем: после пробуждения
+                // придёт SystemDidWake и всё восстановит явно.
+                if state.suspended {
+                    continue;
+                }
                 // Таймаут в непрерывных режимах = пора слать следующий кадр,
                 // но только при включённой подсветке: иначе после «Подсветка:
                 // Выкл» (turn_off_all) очередной кадр снова зажжёт LED —
@@ -163,6 +182,7 @@ fn run(cmd_rx: Receiver<Command>, events_tx: SyncSender<WorkerEvent>) {
                     // ли панель, — внутри device_or_reconnect троттлинг 1 р/с.
                     let _ = device_or_reconnect(&mut state, &events_tx);
                 }
+                maybe_reapply(&mut state, &events_tx);
             }
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -201,6 +221,7 @@ fn handle_command(state: &mut State, cmd: Command, events_tx: &SyncSender<Worker
             state.power = on;
             if on {
                 if !was_on {
+                    state.reapply_pending = false;
                     apply_mode(state, events_tx);
                 }
             } else {
@@ -210,6 +231,7 @@ fn handle_command(state: &mut State, cmd: Command, events_tx: &SyncSender<Worker
         Command::SetMode(mode) => {
             state.mode = mode;
             if state.power {
+                state.reapply_pending = false;
                 apply_mode(state, events_tx);
             }
             let _ = events_tx.send(WorkerEvent::ModeChanged(mode));
@@ -217,6 +239,7 @@ fn handle_command(state: &mut State, cmd: Command, events_tx: &SyncSender<Worker
         Command::SetColor { r, g, b } => {
             state.color = (r, g, b);
             if state.power && state.mode == Mode::Static {
+                state.reapply_pending = false;
                 apply_static(state, events_tx);
             }
         }
@@ -250,8 +273,98 @@ fn handle_command(state: &mut State, cmd: Command, events_tx: &SyncSender<Worker
                 sync_step(state, events_tx);
             }
         }
+        Command::SystemWillSleep => {
+            // Скоро система заморозится: захватчик экрана всё равно умрёт
+            // при сне, сбрасываем заранее. LED не гасим — при пробуждении
+            // режим применится заново (см. SystemDidWake).
+            state.suspended = true;
+            state.capturer = None;
+        }
+        Command::SystemDidWake => {
+            on_system_wake(state, events_tx);
+        }
     }
     true
+}
+
+/// Обработать пробуждение системы. Дубли уведомлений (didWake приходит
+/// не один раз) отсекаются флагом: без предшествующего сна делать нечего.
+fn on_system_wake(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
+    if !should_handle_wake(state.suspended) {
+        return;
+    }
+    state.suspended = false;
+    // Хэндл HID после сна — протухший: USB мог переинициализироваться,
+    // а панель — сброситься. Открываем заново и перечитываем DeviceInfo,
+    // иначе авто-раскладка навсегда останется на старом/фолбэкном числе LED.
+    state.device = None;
+    state.device_led = None;
+    state.reconnect_at = Instant::now();
+    state.capture_retry_at = Instant::now();
+    state.sync_error_reported = false;
+    state.capturer = None;
+    // История сглаживания цветов — до сна, для первого кадра после пробуждения не нужна.
+    state.extractor = ColorExtractor::new(state.settings.postprocess());
+    if state.power && state.mode == Mode::Fireplace {
+        state.fireplace_start = Instant::now();
+    }
+    state.reapply_pending = true;
+    report_device(state, events_tx);
+}
+
+/// Пробуждение обрабатываем только после предшествующего сна.
+fn should_handle_wake(suspended: bool) -> bool {
+    suspended
+}
+
+/// Что делать с отложенным повторным применением режима.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingAction {
+    /// Ждать: система спит или устройство ещё не переподключилось.
+    Wait,
+    /// Применить режим сейчас (Static/Effects после reconnect/wake).
+    Apply,
+    /// Сбросить: режим сам оживёт со стриминга (Sync/Камин) или выключен.
+    Clear,
+}
+
+fn pending_action(
+    power: bool,
+    mode: Mode,
+    suspended: bool,
+    has_device: bool,
+    pending: bool,
+) -> PendingAction {
+    if !pending {
+        return PendingAction::Clear;
+    }
+    if suspended || !has_device {
+        return PendingAction::Wait;
+    }
+    match (power, mode) {
+        (true, Mode::Static) | (true, Mode::Effects(..)) => PendingAction::Apply,
+        _ => PendingAction::Clear,
+    }
+}
+
+/// Если панель (пере)подключилась и режим отложен — применить его:
+/// статичный цвет и аппаратный эффект панель сама не восстановит,
+/// а Sync/Камин и так пошлют следующий кадр по тику.
+fn maybe_reapply(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
+    match pending_action(
+        state.power,
+        state.mode,
+        state.suspended,
+        state.device.is_some(),
+        state.reapply_pending,
+    ) {
+        PendingAction::Wait => {}
+        PendingAction::Clear => state.reapply_pending = false,
+        PendingAction::Apply => {
+            state.reapply_pending = false;
+            apply_mode(state, events_tx);
+        }
+    }
 }
 
 /// Применить текущий режим к устройству.
@@ -361,6 +474,8 @@ fn read_device_info_of(device: &mut Device) -> Option<DeviceInfo> {
 /// Устройство перестало отвечать: закрыть дескриптор и сообщить в UI.
 fn device_lost(state: &mut State, events_tx: &SyncSender<WorkerEvent>, error: &DeviceError) {
     state.device = None;
+    // После переподключения режим применится заново (maybe_reapply).
+    state.reapply_pending = true;
     let _ = events_tx.send(WorkerEvent::DeviceChanged {
         connected: false,
         info: None,
@@ -499,5 +614,65 @@ fn fireplace_step(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
         if let Err(e) = device.send_screen_sync(&payload) {
             device_lost(state, events_tx, &e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_handled_only_after_sleep() {
+        assert!(should_handle_wake(true));
+        // Дубли уведомлений о пробуждении отсекаются: второй didWake подряд
+        // приходит, когда система уже не спит.
+        assert!(!should_handle_wake(false));
+    }
+
+    #[test]
+    fn pending_reapply_applies_static_and_effects() {
+        for mode in [Mode::Static, Mode::Effects(2, 0)] {
+            assert_eq!(
+                pending_action(true, mode, false, true, true),
+                PendingAction::Apply,
+                "{mode:?} должен применяться заново после reconnect/wake"
+            );
+        }
+    }
+
+    #[test]
+    fn pending_reapply_clears_for_streaming_and_off() {
+        // Sync/Камин оживут сами со следующего кадра, Off применять нечего.
+        for (power, mode) in [
+            (true, Mode::Sync),
+            (true, Mode::Fireplace),
+            (false, Mode::Static),
+            (false, Mode::Off),
+            (true, Mode::Off),
+        ] {
+            assert_eq!(
+                pending_action(power, mode, false, true, true),
+                PendingAction::Clear,
+                "power={power} mode={mode:?}"
+            );
+        }
+        assert_eq!(
+            pending_action(true, Mode::Static, false, true, false),
+            PendingAction::Clear
+        );
+    }
+
+    #[test]
+    fn pending_reapply_waits_for_device_and_wake() {
+        // Устройства ещё нет (USB не вернулся после сна) — ждём поллинг.
+        assert_eq!(
+            pending_action(true, Mode::Static, false, false, true),
+            PendingAction::Wait
+        );
+        // Система ещё спит — не применяем.
+        assert_eq!(
+            pending_action(true, Mode::Static, true, true, true),
+            PendingAction::Wait
+        );
     }
 }

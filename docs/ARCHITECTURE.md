@@ -62,7 +62,8 @@
                                          1a86:fe07 HID interface 0 (64-байтные отчёты)
 ```
 
-- `Command`: `SetPower`, `SetMode`, `SetColor`, `SetBrightness`, `SetSettings`, `Quit`.
+- `Command`: `SetPower`, `SetMode`, `SetColor`, `SetBrightness`, `SetSettings`,
+  `SystemWillSleep`, `SystemDidWake`, `Quit`.
 - `WorkerEvent`: `DeviceChanged { connected, info }`, `ModeChanged`, `Error(String)`,
   `Update(UpdateEvent)`, `Exited`.
 - Непрерывные режимы тикают по таймауту `recv_timeout`; кадр screen sync —
@@ -87,6 +88,15 @@
   переотправляется. В статичных режимах наличие устройства опрашивается
   раз в секунду; при ошибках захвата экрана — бэкофф ~1 с и пересоздание
   захватчика.
+- Жизненный цикл macOS (см. ADR-009): делегат подписан на
+  `NSWorkspaceWillSleepNotification` / `NSWorkspaceDidWakeNotification` и шлёт
+  engine `Command::SystemWillSleep` / `SystemDidWake`. Перед сном движок
+  встаёт на паузу (LED не гасится), при пробуждении HID-хэндл сбрасывается,
+  устройство переоткрывается, `DeviceInfo` перечитывается, захватчик и
+  экстрактор пересоздаются. После пробуждения и любого переподключения
+  (`reapply_pending`) статичный цвет и аппаратный эффект применяются заново;
+  Sync/Камин оживают сами со следующего кадра стриминга. Пока идёт стриминг
+  (питание + Sync/Камин), UI держит `NSActivity` против App Nap.
 
 ## Как расширять
 
