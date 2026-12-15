@@ -32,9 +32,21 @@ else
 fi
 
 # Постоянный сертификат для подписи (второй аргумент --sign "ИМЯ").
+# --sign без значения — ошибка usage, а не молчаливая ad-hoc подпись.
 IDENTITY=""
-if [ "${2:-}" = "--sign" ] && [ -n "${3:-}" ]; then
+if [ "${2:-}" = "--sign" ]; then
+    if [ -z "${3:-}" ]; then
+        echo "Использование: $0 [--release|--debug|--skip-sign] [--sign \"ИМЯ\"]" >&2
+        exit 2
+    fi
     IDENTITY="$3"
+elif [ "$#" -gt 1 ]; then
+    echo "Использование: $0 [--release|--debug|--skip-sign] [--sign \"ИМЯ\"]" >&2
+    exit 2
+fi
+if [ "$#" -gt 3 ]; then
+    echo "Использование: $0 [--release|--debug|--skip-sign] [--sign \"ИМЯ\"]" >&2
+    exit 2
 fi
 
 # Версия для Info.plist берётся из [workspace.package] Cargo.toml —
@@ -64,7 +76,9 @@ cp "$ASSETS"/menubar@1x.png "$ASSETS"/menubar@2x.png "$ASSETS"/menubar@3x.png \
    "$APP/Contents/Resources/"
 
 # App icon: из мастера 1024×1024 собираем .icns (sips → iconset → iconutil).
-ICONSET="$(mktemp -d)/AppIcon.iconset"
+ICON_WORKDIR="$(mktemp -d)"
+trap 'rm -rf "$ICON_WORKDIR"' EXIT
+ICONSET="$ICON_WORKDIR/AppIcon.iconset"
 mkdir -p "$ICONSET"
 for spec in \
     "16 icon_16x16.png" "32 icon_16x16@2x.png" \

@@ -7,7 +7,7 @@
 #   1) читает версию из [workspace.package] Cargo.toml (единый источник истины);
 #   2) собирает и подписывает QuikLight.app (build_app.sh --release --sign);
 #   3) упаковывает .app в QuikLight-<версия>.zip (ditto, с сохранением ресурсов);
-#   4) считает SHA-256 и размер;
+#   4) считает SHA-256;
 #   5) пишет latest.json — манифест, который читает само приложение;
 #   6) создаёт тег v<версия> и GitHub Release с ассетами .zip и latest.json.
 #
@@ -28,11 +28,19 @@ MIN_MACOS="13.0"
 while [ $# -gt 0 ]; do
     case "$1" in
         --sign)
-            IDENTITY="${2:-}"
+            if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+                echo "Использование: $0 [--sign \"ИМЯ\"] [--notes FILE] [--draft]" >&2
+                exit 2
+            fi
+            IDENTITY="$2"
             shift 2
             ;;
         --notes)
-            NOTES_FILE="${2:-}"
+            if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
+                echo "Использование: $0 [--sign \"ИМЯ\"] [--notes FILE] [--draft]" >&2
+                exit 2
+            fi
+            NOTES_FILE="$2"
             shift 2
             ;;
         --draft)
@@ -90,8 +98,20 @@ rm -f "$ZIP"
 /usr/bin/ditto -c -k --sequesterRsrc --keepParent "target/release/QuikLight.app" "$ZIP"
 
 SHA="$(/usr/bin/shasum -a 256 "$ZIP" | cut -d' ' -f1)"
-SIZE="$(/usr/bin/stat -f%z "$ZIP")"
 ASSET="$(basename "$ZIP")"
+
+# MIN_MACOS берём из собранного бандла (LSMinimumSystemVersion из build_app.sh),
+# а не держим вторую копию константы, которая может рассинхронизироваться.
+PLIST="target/release/QuikLight.app/Contents/Info.plist"
+if [ -f "$PLIST" ]; then
+    MIN_MACOS="$(/usr/bin/plutil -extract LSMinimumSystemVersion raw -o - "$PLIST" 2>/dev/null || echo "$MIN_MACOS")"
+fi
+
+# Приложение читает манифест только из upstream-репозитория (FEED_URL в
+# updater.rs): релиз в чужом репозитории самообновление не найдёт.
+if [ "$REPO" != "antonbru/quiklight-macos" ]; then
+    echo "⚠ QUIKLIGHT_REPO=$REPO: приложение смотрит манифест в antonbru/quiklight-macos — автообновление этот релиз не увидит." >&2
+fi
 URL="https://github.com/$REPO/releases/download/$TAG/$ASSET"
 
 # Манифест читает приложение (см. crates/quiklight-app/src/updater.rs).
