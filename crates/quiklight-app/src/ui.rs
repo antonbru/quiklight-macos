@@ -9,7 +9,7 @@ use objc2::{sel, MainThreadMarker};
 use block2::RcBlock;
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSBezierPath, NSButton, NSColor, NSControl,
-    NSControlStateValueOn, NSImage, NSSlider, NSStepper, NSTextField, NSView,
+    NSControlStateValueOn, NSImage, NSPopUpButton, NSSlider, NSStepper, NSTextField, NSView,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
@@ -178,6 +178,31 @@ pub(crate) fn checkbox(
     cb.setState(NSControlStateValueOn);
     content.addSubview(&cb);
     cb
+}
+
+/// Строка «метка + попап выбора»; значение читается по `indexOfSelectedItem`
+/// при применении настроек (действия по изменению не требуется).
+pub(crate) fn popup_row(
+    content: &NSView,
+    title: &str,
+    items: &[&str],
+    y: f64,
+    mtm: MainThreadMarker,
+) -> Retained<NSPopUpButton> {
+    content.addSubview(&label(title, 12.0, y, 110.0, mtm));
+    let popup = NSPopUpButton::new(mtm);
+    popup.setFrame(NSRect::new(
+        NSPoint::new(130.0, y - 2.0),
+        NSSize::new(180.0, 26.0),
+    ));
+    for item in items {
+        popup.addItemWithTitle(&NSString::from_str(item));
+    }
+    if !items.is_empty() {
+        popup.selectItemAtIndex(0);
+    }
+    content.addSubview(&popup);
+    popup
 }
 
 /// Модальный алерт с сообщением.

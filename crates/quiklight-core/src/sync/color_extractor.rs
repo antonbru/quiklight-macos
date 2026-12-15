@@ -274,6 +274,10 @@ pub struct PostProcessConfig {
     pub light_compression: bool,
     /// Временно́е сглаживание (среднее по последним N кадрам).
     pub smoothing: bool,
+    /// Порядок каналов на проводе (калибровка распиновки ленты).
+    pub wire_order: crate::color::WireOrder,
+    /// Развернуть направление ленты (LED 1 — в противоположном конце).
+    pub reversed: bool,
 }
 
 impl Default for PostProcessConfig {
@@ -283,6 +287,8 @@ impl Default for PostProcessConfig {
             saturation: 1.0,
             light_compression: false,
             smoothing: true,
+            wire_order: crate::color::WireOrder::Rgb,
+            reversed: false,
         }
     }
 }
@@ -345,8 +351,9 @@ impl ColorExtractor {
             })
             .collect();
 
-        // Временно́е сглаживание.
-        if self.config.smoothing {
+        // Временно́е сглаживание — в логических RGB: история не знает
+        // про калибровку, а `set_config` чистит её при смене конфига.
+        let logical = if self.config.smoothing {
             // Раскладка/число LED сменились — старая история другой длины
             // иначе отравит усреднение на SMOOTHING_FRAMES кадров.
             if self.history.iter().any(|f| f.len() != processed.len()) {
@@ -360,7 +367,12 @@ impl ColorExtractor {
         } else {
             self.history.clear();
             processed
-        }
+        };
+
+        // Калибровка ленты — последним шагом, уже на проводе: перестановка
+        // каналов после насыщенности (HSL с перестановкой не коммутирует)
+        // и разворот направления перед SC-кадром.
+        crate::color::calibrate_colors(&logical, self.config.wire_order, self.config.reversed)
     }
 
     fn averaged(&self) -> Vec<Rgb> {
@@ -546,10 +558,8 @@ mod tests {
         // Весь экран красный → все LED красные.
         let frame = solid_frame(1920, 1080, (255, 0, 0));
         let mut ex = ColorExtractor::new(PostProcessConfig {
-            gamma: 1.0,
-            saturation: 1.0,
-            light_compression: false,
             smoothing: false,
+            ..PostProcessConfig::default()
         });
         let layout = EdgeLayout::default_for(51);
         let colors = ex.extract(&frame, 1920 * 4, 1920, 1080, &layout);
@@ -602,12 +612,70 @@ mod tests {
     }
 
     #[test]
+    fn wire_order_permits_red_to_green_on_grb_panel() {
+        // Весь экран красный, панель GRB → на проводе первый байт зелёный.
+        let frame = solid_frame(320, 180, (255, 0, 0));
+        let mut ex = ColorExtractor::new(PostProcessConfig {
+            wire_order: crate::color::WireOrder::Grb,
+            smoothing: false,
+            ..PostProcessConfig::default()
+        });
+        let layout = EdgeLayout::default_for(51);
+        let colors = ex.extract(&frame, 320 * 4, 320, 180, &layout);
+        assert_eq!(colors.len(), 51);
+        assert!(colors.iter().all(|c| *c == (0, 255, 0)), "got {colors:?}");
+    }
+
+    #[test]
+    fn reversed_flips_led_order() {
+        // Тот же кадр, что в extract_left_edge_blue_top_green: слева синий,
+        // сверху зелёный. С реверсом сначала идут верхние LED (зелёные),
+        // в конце — левые (синие).
+        let (w, h) = (320u32, 180u32);
+        let mut frame = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let (r, g, b) = if x < 20 {
+                    (0, 0, 255)
+                } else if y < 20 {
+                    (0, 255, 0)
+                } else {
+                    (0, 0, 0)
+                };
+                frame[i..i + 3].copy_from_slice(&[b, g, r]);
+                frame[i + 3] = 255;
+            }
+        }
+        let mut ex = ColorExtractor::new(PostProcessConfig {
+            reversed: true,
+            smoothing: false,
+            ..PostProcessConfig::default()
+        });
+        let layout = EdgeLayout {
+            left: 4,
+            top: 8,
+            right: 0,
+            bottom: 0,
+        };
+        let colors = ex.extract(&frame, w * 4, w, h, &layout);
+        assert_eq!(colors.len(), 12);
+        for c in &colors[0..8] {
+            assert!(c.1 > c.0 && c.1 >= c.2, "ожидаем зелень верха, got {c:?}");
+        }
+        for c in &colors[8..12] {
+            assert!(
+                c.2 > c.0 && c.2 >= c.1,
+                "ожидаем синеву левого края, got {c:?}"
+            );
+        }
+    }
+
+    #[test]
     fn smoothing_averages_frames() {
         let mut ex = ColorExtractor::new(PostProcessConfig {
-            gamma: 1.0,
-            saturation: 1.0,
-            light_compression: false,
             smoothing: true,
+            ..PostProcessConfig::default()
         });
         let layout = EdgeLayout {
             left: 1,

@@ -6,6 +6,106 @@
 /// Цвет в sRGB: каналы `(R, G, B)`, каждый 0..=255.
 pub type Rgb = (u8, u8, u8);
 
+/// Порядок каналов на проводе: строка из букв — порядок, в котором хост шлёт
+/// байты, а кристалл LED раскладывает их по своим элементам.
+///
+/// Пример: у ленты с распиновкой GRB первый байт зажигает зелёный элемент,
+/// поэтому логический красный `(255, 0, 0)` нужно отправить как `(0, 255, 0)`.
+/// Дефолт `Rgb` — как шлёт официальный SyncLight и любая панель без калибровки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WireOrder {
+    #[default]
+    Rgb,
+    Rbg,
+    Grb,
+    Gbr,
+    Brg,
+    Bgr,
+}
+
+impl WireOrder {
+    /// Все порядки в порядке попапа настроек.
+    pub const ALL: [Self; 6] = [
+        Self::Rgb,
+        Self::Rbg,
+        Self::Grb,
+        Self::Gbr,
+        Self::Brg,
+        Self::Bgr,
+    ];
+
+    /// Подпись для UI (строка байт на проводе).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rgb => "RGB",
+            Self::Rbg => "RBG",
+            Self::Grb => "GRB",
+            Self::Gbr => "GBR",
+            Self::Brg => "BRG",
+            Self::Bgr => "BGR",
+        }
+    }
+
+    /// Индекс в [`Self::ALL`] (для попапа настроек).
+    pub fn index(self) -> usize {
+        match self {
+            Self::Rgb => 0,
+            Self::Rbg => 1,
+            Self::Grb => 2,
+            Self::Gbr => 3,
+            Self::Brg => 4,
+            Self::Bgr => 5,
+        }
+    }
+
+    /// Логический цвет → байты в порядке на проводе.
+    pub fn apply(self, c: Rgb) -> Rgb {
+        let (r, g, b) = c;
+        match self {
+            Self::Rgb => (r, g, b),
+            Self::Rbg => (r, b, g),
+            Self::Grb => (g, r, b),
+            Self::Gbr => (g, b, r),
+            Self::Brg => (b, r, g),
+            Self::Bgr => (b, g, r),
+        }
+    }
+}
+
+/// Калибровка ленты на векторе цветов: перестановка каналов каждого LED
+/// и (если `reversed`) разворот направления — LED 1 получает цвет последнего
+/// логического LED. Применяется последним шагом перед отправкой на панель.
+pub fn calibrate_colors(colors: &[Rgb], order: WireOrder, reversed: bool) -> Vec<Rgb> {
+    if reversed {
+        colors.iter().rev().map(|c| order.apply(*c)).collect()
+    } else {
+        colors.iter().map(|c| order.apply(*c)).collect()
+    }
+}
+
+/// Калибровка готового payload `[R,G,B, R,G,B, ...]`: перестановка троек
+/// и разворот порядка троек. Хвост неполной тройки (в наших payload не бывает)
+/// копируется как есть.
+pub fn calibrate_payload(payload: &[u8], order: WireOrder, reversed: bool) -> Vec<u8> {
+    let triples: Vec<&[u8]> = payload.chunks_exact(3).collect();
+    let mut out = Vec::with_capacity(payload.len());
+    let emit = |triple: &[u8], out: &mut Vec<u8>| {
+        let c = order.apply((triple[0], triple[1], triple[2]));
+        out.extend_from_slice(&[c.0, c.1, c.2]);
+    };
+    if reversed {
+        for triple in triples.iter().rev() {
+            emit(triple, &mut out);
+        }
+    } else {
+        for triple in &triples {
+            emit(triple, &mut out);
+        }
+    }
+    out.extend_from_slice(payload.get(triples.len() * 3..).unwrap_or(&[]));
+    out
+}
+
 /// HSV → RGB.
 ///
 /// - `h` — тон в градусах; значение вне `0..360` берётся по модулю;
@@ -70,6 +170,59 @@ mod tests {
         assert_eq!(hsv_to_rgb(f32::NAN, 1.0, 1.0), (255, 0, 0));
         assert_eq!(hsv_to_rgb(0.0, f32::NAN, 1.0), (255, 255, 255));
         assert_eq!(hsv_to_rgb(0.0, 2.0, 2.0), (255, 0, 0));
+    }
+
+    #[test]
+    fn wire_order_all_permutations() {
+        // (10,20,30) = (R,G,B): каждая строка — байты на проводе.
+        let c = (10, 20, 30);
+        assert_eq!(WireOrder::Rgb.apply(c), (10, 20, 30));
+        assert_eq!(WireOrder::Rbg.apply(c), (10, 30, 20));
+        assert_eq!(WireOrder::Grb.apply(c), (20, 10, 30));
+        assert_eq!(WireOrder::Gbr.apply(c), (20, 30, 10));
+        assert_eq!(WireOrder::Brg.apply(c), (30, 10, 20));
+        assert_eq!(WireOrder::Bgr.apply(c), (30, 20, 10));
+        // Красный на GRB-панели: первый байт = зелёный элемент → (0,255,0).
+        assert_eq!(WireOrder::Grb.apply((255, 0, 0)), (0, 255, 0));
+        // Белый инвариантен при любой перестановке (тест ориентации на нём).
+        for o in WireOrder::ALL {
+            assert_eq!(o.apply((255, 255, 255)), (255, 255, 255));
+        }
+        assert_eq!(WireOrder::default(), WireOrder::Rgb);
+        assert_eq!(WireOrder::Grb.index(), 2);
+        assert_eq!(WireOrder::ALL[WireOrder::Bgr.index()], WireOrder::Bgr);
+        assert_eq!(WireOrder::Bgr.label(), "BGR");
+    }
+
+    #[test]
+    fn calibrate_colors_reverses_and_permutes() {
+        let colors = [(10, 20, 30), (1, 2, 3)];
+        assert_eq!(
+            calibrate_colors(&colors, WireOrder::Rgb, false),
+            vec![(10, 20, 30), (1, 2, 3)]
+        );
+        // Реверс: LED 1 получает цвет последнего, каналы переставлены.
+        assert_eq!(
+            calibrate_colors(&colors, WireOrder::Grb, true),
+            vec![(2, 1, 3), (20, 10, 30)]
+        );
+    }
+
+    #[test]
+    fn calibrate_payload_swaps_triples() {
+        let payload = [10, 20, 30, 1, 2, 3];
+        assert_eq!(
+            calibrate_payload(&payload, WireOrder::Rgb, true),
+            vec![1, 2, 3, 10, 20, 30]
+        );
+        assert_eq!(
+            calibrate_payload(&payload, WireOrder::Bgr, false),
+            vec![30, 20, 10, 3, 2, 1]
+        );
+        assert_eq!(
+            calibrate_payload(&[], WireOrder::Grb, true),
+            Vec::<u8>::new()
+        );
     }
 
     #[test]

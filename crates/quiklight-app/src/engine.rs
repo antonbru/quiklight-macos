@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 use hidapi::HidApi;
+use quiklight_core::color::calibrate_payload;
 use quiklight_core::hid::device::{Device, DeviceError};
 use quiklight_core::hid::device_info::DeviceInfo;
 use quiklight_core::protocol::actions::{
@@ -47,6 +48,8 @@ pub enum Command {
     SetBrightness(u8),
     /// Обновить настройки.
     SetSettings(Settings),
+    /// Запустить тест ориентации ленты (калибровка, см. `effects::calibration`).
+    RunCalibrationTest,
     /// Система уходит в сон: движок встаёт на паузу (LED не гасим).
     SystemWillSleep,
     /// Система проснулась: переоткрыть устройство, перечитать число LED
@@ -120,6 +123,19 @@ struct State {
     sync_error_reported: bool,
     /// Момент, раньше которого не повторяем захват после ошибки (бэкофф ~1 с).
     capture_retry_at: Instant,
+    /// Идёт тест ориентации ленты; пока активен, обычные режимы молчат.
+    calibration: Option<CalibrationTest>,
+}
+
+/// Состояние идущего теста ориентации.
+struct CalibrationTest {
+    steps: Vec<crate::effects::calibration::CalibrationStep>,
+    /// Число LED в payload (заморожено на старте: раскладка посреди теста не меняется).
+    total: usize,
+    /// Индекс следующего шага к показу.
+    index: usize,
+    /// Момент, когда текущий шаг можно сменить.
+    deadline: Instant,
 }
 
 fn run(cmd_rx: Receiver<Command>, events_tx: SyncSender<WorkerEvent>) {
@@ -139,6 +155,7 @@ fn run(cmd_rx: Receiver<Command>, events_tx: SyncSender<WorkerEvent>) {
         reapply_pending: false,
         sync_error_reported: false,
         capture_retry_at: Instant::now(),
+        calibration: None,
     };
 
     // Первичная проверка устройства.
@@ -170,7 +187,10 @@ fn run(cmd_rx: Receiver<Command>, events_tx: SyncSender<WorkerEvent>) {
                 // но только при включённой подсветке: иначе после «Подсветка:
                 // Выкл» (turn_off_all) очередной кадр снова зажжёт LED —
                 // выключение в режимах Screen sync / Камин не работало бы.
-                if state.power && matches!(state.mode, Mode::Sync | Mode::Fireplace) {
+                if state.calibration.is_some() {
+                    // Тест ориентации в приоритете: Sync/Камин не перебивают шаги.
+                    calibration_step(&mut state, &events_tx);
+                } else if state.power && matches!(state.mode, Mode::Sync | Mode::Fireplace) {
                     match state.mode {
                         Mode::Sync => sync_step(&mut state, &events_tx),
                         Mode::Fireplace => fireplace_step(&mut state, &events_tx),
@@ -202,6 +222,10 @@ fn run(cmd_rx: Receiver<Command>, events_tx: SyncSender<WorkerEvent>) {
 /// режимах — опрос наличия устройства раз в секунду (иначе поток блокируется
 /// в recv и подключение панели замечается лишь на следующей команде).
 fn frame_interval(state: &State) -> Option<Duration> {
+    // Тест ориентации тикает по дедлайну текущего шага.
+    if let Some(cal) = state.calibration.as_ref() {
+        return Some(cal.deadline.saturating_duration_since(Instant::now()));
+    }
     match state.mode {
         Mode::Sync => Some(Duration::from_millis(state.settings.frame_interval_ms())),
         // Камин рисуем ~30 fps — достаточно для плавного мерцания без нагрузки.
@@ -215,6 +239,7 @@ fn handle_command(state: &mut State, cmd: Command, events_tx: &SyncSender<Worker
     match cmd {
         Command::Quit => return false,
         Command::SetPower(on) => {
+            state.calibration = None;
             // Применяем режим только на переходе выкл→вкл: UI может прислать
             // SetPower(true) повторно (уже включён) — дубли кадров не нужны.
             let was_on = state.power;
@@ -229,6 +254,7 @@ fn handle_command(state: &mut State, cmd: Command, events_tx: &SyncSender<Worker
             }
         }
         Command::SetMode(mode) => {
+            state.calibration = None;
             state.mode = mode;
             if state.power {
                 state.reapply_pending = false;
@@ -237,6 +263,7 @@ fn handle_command(state: &mut State, cmd: Command, events_tx: &SyncSender<Worker
             let _ = events_tx.send(WorkerEvent::ModeChanged(mode));
         }
         Command::SetColor { r, g, b } => {
+            state.calibration = None;
             state.color = (r, g, b);
             if state.power && state.mode == Mode::Static {
                 state.reapply_pending = false;
@@ -244,6 +271,7 @@ fn handle_command(state: &mut State, cmd: Command, events_tx: &SyncSender<Worker
             }
         }
         Command::SetBrightness(v) => {
+            state.calibration = None;
             state.brightness = v.min(100);
             let brightness = state.brightness;
             let static_mode = state.power && state.mode == Mode::Static;
@@ -265,6 +293,7 @@ fn handle_command(state: &mut State, cmd: Command, events_tx: &SyncSender<Worker
             }
         }
         Command::SetSettings(s) => {
+            state.calibration = None;
             state.settings = s.sanitized();
             state.extractor.set_config(state.settings.postprocess());
             // В sync режиме пересоздаём захватчик под новый fps не нужно —
@@ -273,7 +302,11 @@ fn handle_command(state: &mut State, cmd: Command, events_tx: &SyncSender<Worker
                 sync_step(state, events_tx);
             }
         }
+        Command::RunCalibrationTest => {
+            start_calibration(state, events_tx);
+        }
         Command::SystemWillSleep => {
+            state.calibration = None;
             // Скоро система заморозится: захватчик экрана всё равно умрёт
             // при сне, сбрасываем заранее. LED не гасим — при пробуждении
             // режим применится заново (см. SystemDidWake).
@@ -351,6 +384,11 @@ fn pending_action(
 /// статичный цвет и аппаратный эффект панель сама не восстановит,
 /// а Sync/Камин и так пошлют следующий кадр по тику.
 fn maybe_reapply(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
+    // Во время теста ориентации отложенное применение режима не должно
+    // перебивать его кадры (pending снимется/применится на финише теста).
+    if state.calibration.is_some() {
+        return;
+    }
     match pending_action(
         state.power,
         state.mode,
@@ -392,7 +430,10 @@ fn apply_mode(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
 }
 
 fn apply_static(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
-    let (r, g, b) = state.color;
+    // Та же калибровка распиновки, что и у screen sync: иначе пресет
+    // «красный» на GRB-панели светился бы зелёным (реверс на равномерном
+    // цвете всей ленты не виден и не применяется).
+    let (r, g, b) = state.settings.wire_order.apply(state.color);
     if let Some(device) = device_or_reconnect(state, events_tx) {
         let id = device.next_session_id();
         let frame = set_section_led(id, &[(1, r, g, b, LED_END)]);
@@ -608,12 +649,109 @@ fn fireplace_step(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
         return;
     }
     let t = state.fireplace_start.elapsed().as_secs_f64();
-    let payload = crate::effects::fireplace::payload(&layout, t);
+    let raw = crate::effects::fireplace::payload(&layout, t);
+    // Распиновка та же, что у screen sync: перестановка каналов + реверс.
+    let payload = calibrate_payload(&raw, state.settings.wire_order, state.settings.reversed);
 
     if let Some(device) = device_or_reconnect(state, events_tx) {
         if let Err(e) = device.send_screen_sync(&payload) {
             device_lost(state, events_tx, &e);
         }
+    }
+}
+
+/// Запустить тест ориентации по текущей эффективной раскладке и отправить
+/// первый шаг сразу (дальше — по таймауту в `run`).
+fn start_calibration(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
+    // Сначала устройство: свежеоткрытая панель обновит `device_led`, и авто-
+    // раскладка не уедет на фолбэк DEFAULT_LED_COUNT.
+    if device_or_reconnect(state, events_tx).is_none() {
+        let _ = events_tx.send(WorkerEvent::Error(
+            "Тест ориентации недоступен: панель не подключена.".to_string(),
+        ));
+        return;
+    }
+    let layout = state.settings.layout_effective(state.device_led);
+    let steps = crate::effects::calibration::steps(&layout);
+    if steps.is_empty() {
+        let _ = events_tx.send(WorkerEvent::Error(
+            "Тест ориентации недоступен: раскладка ленты пуста (0 LED).".to_string(),
+        ));
+        return;
+    }
+    state.reapply_pending = false;
+    state.calibration = Some(CalibrationTest {
+        steps,
+        total: layout.total() as usize,
+        index: 0,
+        deadline: Instant::now(),
+    });
+    calibration_step(state, events_tx);
+}
+
+/// Один шаг теста ориентации: показать очередной LED, если его время пришло.
+/// По завершении восстановить прежний режим (или погасить ленту, если
+/// подсветка была выключена).
+fn calibration_step(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
+    let Some(cal) = state.calibration.as_ref() else {
+        return;
+    };
+    if Instant::now() < cal.deadline {
+        return;
+    }
+    if cal.index >= cal.steps.len() {
+        finish_calibration(state, events_tx);
+        return;
+    }
+    let step = cal.steps[cal.index];
+    let payload = crate::effects::calibration::frame_payload(cal.total, &step);
+
+    // `Err(None)` — устройства нет (переподключение в троттлинге/нет панели),
+    // `Err(Some(e))` — запись упала. Borrow устройства отпускаем до `device_lost`.
+    let sent: Result<(), Option<DeviceError>> =
+        if let Some(device) = device_or_reconnect(state, events_tx) {
+            device.send_screen_sync(&payload).map_err(Some)
+        } else {
+            Err(None)
+        };
+    match sent {
+        Err(None) => {
+            state.calibration = None;
+            let _ = events_tx.send(WorkerEvent::Error(
+                "Тест ориентации прерван: панель отключилась.".to_string(),
+            ));
+            return;
+        }
+        Err(Some(e)) => {
+            state.calibration = None;
+            device_lost(state, events_tx, &e);
+            return;
+        }
+        Ok(()) => {}
+    }
+    if let Some(cal) = state.calibration.as_mut() {
+        cal.index += 1;
+        cal.deadline = Instant::now() + step.hold;
+    }
+}
+
+/// Завершить тест: вернуть прежний режим, а если подсветка выключена
+/// (тест запускали из настроек) — погасить ленту, чтобы маркер не остался.
+fn finish_calibration(state: &mut State, events_tx: &SyncSender<WorkerEvent>) {
+    state.calibration = None;
+    state.reapply_pending = false;
+    if state.power && state.mode != Mode::Off {
+        apply_mode(state, events_tx);
+        return;
+    }
+    let mut off_error: Option<DeviceError> = None;
+    if let Some(device) = state.device.as_mut() {
+        if let Err(e) = device.turn_off_all() {
+            off_error = Some(e);
+        }
+    }
+    if let Some(e) = off_error {
+        device_lost(state, events_tx, &e);
     }
 }
 

@@ -2,6 +2,7 @@
 //! (`engine`). Здесь же — производные значения (эффективное число LED,
 //! раскладка, интервал кадров, конфиг постобработки).
 
+use quiklight_core::color::WireOrder;
 use quiklight_core::hid::device_info::DEFAULT_LED_COUNT;
 use quiklight_core::sync::color_extractor::PostProcessConfig;
 use quiklight_core::sync::led_mapper::EdgeLayout;
@@ -27,6 +28,10 @@ pub struct Settings {
     pub light_compression: bool,
     /// Выключать подсветку при выходе из приложения.
     pub turn_off_on_exit: bool,
+    /// Порядок каналов на проводе (калибровка распиновки ленты).
+    pub wire_order: WireOrder,
+    /// Развернуть направление ленты: LED 1 — в противоположном конце.
+    pub reversed: bool,
 }
 
 impl Default for Settings {
@@ -45,6 +50,8 @@ impl Default for Settings {
             smoothing: true,
             light_compression: false,
             turn_off_on_exit: true,
+            wire_order: WireOrder::Rgb,
+            reversed: false,
         }
     }
 }
@@ -114,6 +121,8 @@ impl Settings {
             saturation: self.saturation,
             light_compression: self.light_compression,
             smoothing: self.smoothing,
+            wire_order: self.wire_order,
+            reversed: self.reversed,
         }
     }
 }
@@ -203,6 +212,21 @@ mod tests {
             ..Settings::default()
         };
         assert!(full.layout_matches_led_count(Some(51)));
+    }
+
+    #[test]
+    fn calibration_defaults_and_postprocess() {
+        let s = Settings::default();
+        assert_eq!(s.wire_order, WireOrder::Rgb);
+        assert!(!s.reversed);
+        let s = Settings {
+            wire_order: WireOrder::Bgr,
+            reversed: true,
+            ..Settings::default()
+        };
+        let pp = s.postprocess();
+        assert_eq!(pp.wire_order, WireOrder::Bgr);
+        assert!(pp.reversed);
     }
 
     #[test]

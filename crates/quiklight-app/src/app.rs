@@ -219,55 +219,37 @@ define_class!(
 
         #[unsafe(method(applySettings:))]
         fn apply_settings(&self, _sender: &AnyObject) {
-            let panel_ref = self.ivars().settings_panel.borrow();
-            let Some(panel) = panel_ref.as_ref() else { return };
-
-            let led = panel.led_stepper.doubleValue().round().clamp(0.0, 500.0) as u16;
-            let top = panel.top_stepper.doubleValue().round().clamp(0.0, 200.0) as u16;
-            let left = panel.left_stepper.doubleValue().round().clamp(0.0, 200.0) as u16;
-            let right = panel.right_stepper.doubleValue().round().clamp(0.0, 200.0) as u16;
-            let fps = panel.fps_slider.doubleValue().round().clamp(20.0, 60.0) as u8;
-            let gamma = panel.gamma_slider.doubleValue().clamp(0.5, 2.5) as f32;
-            let saturation = panel.sat_slider.doubleValue().clamp(0.0, 2.0) as f32;
-            let smoothing = panel.smooth_check.state() == NSControlStateValueOn;
-            let light_compression = panel.lc_check.state() == NSControlStateValueOn;
-            let turn_off_on_exit = panel.off_check.state() == NSControlStateValueOn;
-
-            let settings = Settings {
-                led_count: led,
-                layout: quiklight_core::sync::led_mapper::EdgeLayout { top, left, right, bottom: 0 },
-                fps,
-                gamma,
-                saturation,
-                smoothing,
-                light_compression,
-                turn_off_on_exit,
+            // Borrow панели отпускаем до возможного модального алерта.
+            let settings = {
+                let panel_ref = self.ivars().settings_panel.borrow();
+                let Some(panel) = panel_ref.as_ref() else { return };
+                self.settings_from_panel(panel)
             };
-            drop(panel_ref);
-            // Ручная раскладка обязана сходиться с эффективным числом LED:
-            // иначе SC-кадр уйдёт не той длины и часть ленты молча погаснет.
-            let device_led = self
-                .ivars()
-                .device_info
-                .borrow()
-                .as_ref()
-                .map(|i| u16::from(i.led_count));
-            if !settings.layout_matches_led_count(device_led) {
-                show_alert(
-                    "QuikLight",
-                    &format!(
-                        "Сумма ручной раскладки ({}) не совпадает с числом LED ({}).\n\n\
-                         Исправьте раскладку по краям или число LED.",
-                        settings.layout.total(),
-                        settings.led_count_effective(device_led)
-                    ),
-                );
+            if !self.settings_layout_valid(&settings) {
                 return;
             }
             self.ivars().settings.set(settings);
             self.send(Command::SetSettings(settings));
             self.hide_settings_window();
             self.update_ui();
+        }
+
+        #[unsafe(method(runCalibrationTest:))]
+        fn run_calibration_test(&self, _sender: &AnyObject) {
+            // Тест работает по значениям панели как они есть сейчас:
+            // применяем их в движок, но окно не закрываем (калибровка —
+            // итеративный процесс: выбрал → протестировал → подправил).
+            let settings = {
+                let panel_ref = self.ivars().settings_panel.borrow();
+                let Some(panel) = panel_ref.as_ref() else { return };
+                self.settings_from_panel(panel)
+            };
+            if !self.settings_layout_valid(&settings) {
+                return;
+            }
+            self.ivars().settings.set(settings);
+            self.send(Command::SetSettings(settings));
+            self.send(Command::RunCalibrationTest);
         }
 
         #[unsafe(method(closeSettings:))]
@@ -287,6 +269,7 @@ define_class!(
                 2 => &panel.top_field,
                 3 => &panel.left_field,
                 4 => &panel.right_field,
+                8 => &panel.bottom_field,
                 _ => return,
             };
             field.setStringValue(&NSString::from_str(&format!("{value:.0}")));
@@ -341,6 +324,70 @@ impl AppDelegate {
     /// Отправить команду в фоновый поток.
     fn send(&self, cmd: Command) {
         let _ = self.ivars().cmd.borrow().send(cmd);
+    }
+
+    /// Собрать `Settings` из текущих контролов панели (общий путь для
+    /// «Применить» и «Тест ориентации»: тест смотрит на значения попапа).
+    fn settings_from_panel(&self, panel: &SettingsPanel) -> Settings {
+        let led = panel.led_stepper.doubleValue().round().clamp(0.0, 500.0) as u16;
+        let top = panel.top_stepper.doubleValue().round().clamp(0.0, 200.0) as u16;
+        let left = panel.left_stepper.doubleValue().round().clamp(0.0, 200.0) as u16;
+        let right = panel.right_stepper.doubleValue().round().clamp(0.0, 200.0) as u16;
+        let bottom = panel.bottom_stepper.doubleValue().round().clamp(0.0, 200.0) as u16;
+        let fps = panel.fps_slider.doubleValue().round().clamp(20.0, 60.0) as u8;
+        let gamma = panel.gamma_slider.doubleValue().clamp(0.5, 2.5) as f32;
+        let saturation = panel.sat_slider.doubleValue().clamp(0.0, 2.0) as f32;
+        let smoothing = panel.smooth_check.state() == NSControlStateValueOn;
+        let light_compression = panel.lc_check.state() == NSControlStateValueOn;
+        let turn_off_on_exit = panel.off_check.state() == NSControlStateValueOn;
+        let reversed = panel.reversed_check.state() == NSControlStateValueOn;
+        let wire_order = quiklight_core::color::WireOrder::ALL
+            .get(panel.wire_order_popup.indexOfSelectedItem().max(0) as usize)
+            .copied()
+            .unwrap_or_default();
+
+        Settings {
+            led_count: led,
+            layout: quiklight_core::sync::led_mapper::EdgeLayout {
+                top,
+                left,
+                right,
+                bottom,
+            },
+            fps,
+            gamma,
+            saturation,
+            smoothing,
+            light_compression,
+            turn_off_on_exit,
+            wire_order,
+            reversed,
+        }
+    }
+
+    /// Ручная раскладка обязана сходиться с эффективным числом LED:
+    /// иначе SC-кадр уйдёт не той длины и часть ленты молча погаснет.
+    /// При невалидности показывает алерт и возвращает `false`.
+    fn settings_layout_valid(&self, settings: &Settings) -> bool {
+        let device_led = self
+            .ivars()
+            .device_info
+            .borrow()
+            .as_ref()
+            .map(|i| u16::from(i.led_count));
+        if settings.layout_matches_led_count(device_led) {
+            return true;
+        }
+        show_alert(
+            "QuikLight",
+            &format!(
+                "Сумма ручной раскладки ({}) не совпадает с числом LED ({}).\n\n\
+                 Исправьте раскладку по краям или число LED.",
+                settings.layout.total(),
+                settings.led_count_effective(device_led)
+            ),
+        );
+        false
     }
 
     /// Держать/отпустить `NSActivity` против App Nap по текущему состоянию UI:
