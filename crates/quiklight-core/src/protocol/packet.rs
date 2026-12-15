@@ -73,7 +73,11 @@ fn build_frame(
     action: u8,
     payload: &[u8],
 ) -> Frame {
-    let size = 6 + payload.len();
+    // size — полный размер кадра, поэтому у SC (2-байтный размер) он на 1 больше.
+    let size = match size_field {
+        SizeField::OneByte => 6 + payload.len(),
+        SizeField::TwoBytesBe => 7 + payload.len(),
+    };
     let mut bytes = Vec::with_capacity(size);
     bytes.extend_from_slice(&marker);
     match size_field {
@@ -216,9 +220,20 @@ mod tests {
     fn sc_frame_size_be() {
         let payload = vec![1u8; 10];
         let frame = sc_frame(2, 0x80, &payload).with_checksum();
-        // size = 6 + 10 = 16 = 0x0010
-        assert_eq!(&frame[2..4], &[0x00, 0x10]);
+        // size = полный размер кадра = 7 + 10 = 17 = 0x0011
+        assert_eq!(&frame[2..4], &[0x00, 0x11]);
+        assert_eq!(frame.len(), 17);
         assert!(verify_checksum(&frame));
+    }
+
+    #[test]
+    fn sc_frame_hex_vector() {
+        // Эталон из docs/PROTOCOL.md: payload 10×0x01, id=2, size=0x0011, checksum 0x33.
+        let frame = sc_frame(2, 0x80, &[1u8; 10]).with_checksum();
+        let mut expected = vec![0x53, 0x43, 0x00, 0x11, 0x02, 0x80];
+        expected.extend_from_slice(&[1u8; 10]);
+        expected.push(0x33);
+        assert_eq!(frame, expected);
     }
 
     #[test]

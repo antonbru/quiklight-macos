@@ -59,7 +59,13 @@ impl CliError {
 }
 
 /// Разобрать один числовой аргумент 0..=100 (для brightness/speed).
+/// Лишние аргументы — ошибка usage, а не молча игнорируются.
 fn parse_percent(args: &[String], name: &str) -> Result<u8, CliError> {
+    if args.len() != 1 {
+        return Err(CliError::Usage(format!(
+            "{name} — нужно ровно одно число 0-100"
+        )));
+    }
     let Some(v) = args.first().and_then(|s| s.parse::<u8>().ok()) else {
         return Err(CliError::Usage(format!("{name} — нужно число 0-100")));
     };
@@ -72,8 +78,16 @@ fn parse_percent(args: &[String], name: &str) -> Result<u8, CliError> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    std::process::exit(run(&args[1..]));
+    // args_os + lossy: std::env::args() паникует на не-UTF8 аргументе,
+    // а args[1..] — на пустом argv.
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let rest: &[String] = match args.split_first() {
+        Some((_, rest)) => rest,
+        None => &[],
+    };
+    std::process::exit(run(rest));
 }
 
 fn run(args: &[String]) -> i32 {
@@ -91,10 +105,10 @@ fn run(args: &[String]) -> i32 {
     };
 
     let result = match args[0].as_str() {
-        "info" => cmd_info(&api),
+        "info" => cmd_info(&api, &args[1..]),
         "color" => cmd_color(&api, &args[1..]),
         "brightness" => cmd_brightness(&api, &args[1..]),
-        "off" => cmd_off(&api),
+        "off" => cmd_off(&api, &args[1..]),
         "effect" => cmd_effect(&api, &args[1..]),
         "speed" => cmd_speed(&api, &args[1..]),
         "help" | "--help" | "-h" => {
@@ -137,7 +151,17 @@ fn open_device(api: &HidApi) -> Result<Device, DeviceError> {
     Device::open_first(api)
 }
 
-fn cmd_info(api: &HidApi) -> Result<(), CliError> {
+/// Команды без аргументов не принимают хвостов.
+fn ensure_no_args(args: &[String], name: &str) -> Result<(), CliError> {
+    if args.is_empty() {
+        Ok(())
+    } else {
+        Err(CliError::Usage(format!("{name} не принимает аргументы")))
+    }
+}
+
+fn cmd_info(api: &HidApi, args: &[String]) -> Result<(), CliError> {
+    ensure_no_args(args, "info")?;
     let mut dev = open_device(api)?;
     let id = dev.next_session_id();
     let frame = read_device_info(id);
@@ -207,7 +231,8 @@ fn cmd_brightness(api: &HidApi, args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-fn cmd_off(api: &HidApi) -> Result<(), CliError> {
+fn cmd_off(api: &HidApi, args: &[String]) -> Result<(), CliError> {
+    ensure_no_args(args, "off")?;
     let mut dev = open_device(api)?;
     // 0x97 ×4 + чёрный — общий сценарий из ядра (PROTOCOL.md, п. 2–3).
     dev.turn_off_all()?;
@@ -252,7 +277,7 @@ fn cmd_speed(api: &HidApi, args: &[String]) -> Result<(), CliError> {
     let _response = dev.write_with_response(&frame)?;
     println!(
         "Скорость {val} установлена (на устройство ушло {}).",
-        100 - val
+        (100 - val).clamp(5, 100)
     );
     Ok(())
 }

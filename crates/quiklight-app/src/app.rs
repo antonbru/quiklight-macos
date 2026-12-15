@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, SyncSender};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
@@ -26,7 +26,7 @@ pub(crate) type PresetButton = (u8, u8, u8, Retained<NSButton>);
 /// Ивар-хранилище делегата приложения.
 pub(crate) struct AppIvars {
     /// Канал команд в фоновый поток.
-    pub(crate) cmd: RefCell<Sender<Command>>,
+    pub(crate) cmd: RefCell<SyncSender<Command>>,
     /// Канал событий из фонового потока (опрашивается таймером).
     pub(crate) events: RefCell<Receiver<WorkerEvent>>,
 
@@ -53,7 +53,7 @@ pub(crate) struct AppIvars {
 
     // Обновление приложения.
     /// Клон канала событий для потоков проверки/загрузки обновления.
-    pub(crate) updater_events: RefCell<Sender<WorkerEvent>>,
+    pub(crate) updater_events: RefCell<SyncSender<WorkerEvent>>,
     /// Пункт меню «Проверить обновление…».
     pub(crate) check_update_item: RefCell<Option<Retained<NSMenuItem>>>,
     /// Скачанный и проверенный бандл, готовый к подмене.
@@ -71,8 +71,15 @@ define_class!(
         // ── таймер: опрос событий потока ──
         #[unsafe(method(tick:))]
         fn tick(&self, _timer: &NSTimer) {
-            let events = self.ivars().events.borrow_mut();
-            for event in events.try_iter() {
+            // Сначала сливаем канал в Vec под коротким borrow и отпускаем его:
+            // обработка событий может снова брать events.borrow_mut()
+            // (shutdown_and_terminate ждёт Exited) — удержание borrow через
+            // apply_event приводило к панике «already borrowed».
+            let events: Vec<WorkerEvent> = {
+                let rx = self.ivars().events.borrow_mut();
+                rx.try_iter().collect()
+            };
+            for event in events {
                 self.apply_event(event);
             }
         }
@@ -85,8 +92,14 @@ define_class!(
             if on && self.ivars().mode.get() == Mode::Off {
                 self.ivars().mode.set(Mode::Static);
             }
-            self.send(Command::SetPower(on));
-            self.send(Command::SetMode(self.ivars().mode.get()));
+            // Порядок важен: сначала режим (движок ещё выключен — только
+            // запоминает), затем питание — режим применится ровно один раз.
+            if on {
+                self.send(Command::SetMode(self.ivars().mode.get()));
+                self.send(Command::SetPower(true));
+            } else {
+                self.send(Command::SetPower(false));
+            }
             self.update_ui();
         }
 
@@ -100,8 +113,9 @@ define_class!(
             };
             self.ivars().mode.set(mode);
             self.ivars().power.set(true);
-            self.send(Command::SetPower(true));
+            // Режим — до питания: применится ровно один раз.
             self.send(Command::SetMode(mode));
+            self.send(Command::SetPower(true));
             self.update_ui();
         }
 
@@ -119,8 +133,9 @@ define_class!(
             };
             self.ivars().mode.set(mode);
             self.ivars().power.set(true);
-            self.send(Command::SetPower(true));
+            // Режим — до питания: применится ровно один раз.
             self.send(Command::SetMode(mode));
+            self.send(Command::SetPower(true));
             self.update_ui();
         }
 
@@ -138,9 +153,10 @@ define_class!(
             self.ivars().color.set((r, g, b));
             self.ivars().mode.set(Mode::Static);
             self.ivars().power.set(true);
-            self.send(Command::SetPower(true));
-            self.send(Command::SetMode(Mode::Static));
+            // Цвет и режим — до питания: статика применится один раз новым цветом.
             self.send(Command::SetColor { r, g, b });
+            self.send(Command::SetMode(Mode::Static));
+            self.send(Command::SetPower(true));
             self.update_ui();
         }
 
@@ -200,6 +216,26 @@ define_class!(
                 turn_off_on_exit,
             };
             drop(panel_ref);
+            // Ручная раскладка обязана сходиться с эффективным числом LED:
+            // иначе SC-кадр уйдёт не той длины и часть ленты молча погаснет.
+            let device_led = self
+                .ivars()
+                .device_info
+                .borrow()
+                .as_ref()
+                .map(|i| u16::from(i.led_count));
+            if !settings.layout_matches_led_count(device_led) {
+                show_alert(
+                    "QuikLight",
+                    &format!(
+                        "Сумма ручной раскладки ({}) не совпадает с числом LED ({}).\n\n\
+                         Исправьте раскладку по краям или число LED.",
+                        settings.layout.total(),
+                        settings.led_count_effective(device_led)
+                    ),
+                );
+                return;
+            }
             self.ivars().settings.set(settings);
             self.send(Command::SetSettings(settings));
             self.hide_settings_window();
@@ -379,8 +415,10 @@ impl AppDelegate {
     fn shutdown_and_terminate(&self) {
         self.send(Command::Quit);
         // Ждём ack «поток завершился»: он гасит LED (если включена опция).
-        // Ограничено 2 секундами, чтобы не зависнуть при сбое захвата экрана.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // Шаг движка может блокироваться захватом экрана (таймауты 5–10 с в
+        // ScreenCapturer), поэтому ждём с запасом; по истечении всё равно
+        // завершаемся, чтобы не зависнуть навсегда.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
         while std::time::Instant::now() < deadline {
             {
                 let events = self.ivars().events.borrow_mut();

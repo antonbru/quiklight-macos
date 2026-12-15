@@ -11,7 +11,7 @@
 use hidapi::HidApi;
 use quiklight_core::color::hsv_to_rgb;
 use quiklight_core::hid::device::Device;
-use quiklight_core::hid::device_info::parse_device_info;
+use quiklight_core::hid::device_info::{parse_device_info, DEFAULT_LED_COUNT};
 use quiklight_core::protocol::actions::read_device_info;
 
 fn main() {
@@ -37,7 +37,11 @@ fn main() {
         .ok()
         .and_then(|raw| Device::parse_rb_response(&raw).ok())
         .and_then(|frame| parse_device_info(&frame));
-    let led_count = info.as_ref().map(|i| i.led_count as usize).unwrap_or(51);
+    let led_count = info
+        .as_ref()
+        .map(|i| i.led_count as usize)
+        .filter(|n| *n > 0)
+        .unwrap_or(DEFAULT_LED_COUNT as usize);
     println!(
         "sync_probe: LED = {led_count}, прошивка = {}",
         info.map(|i| i.firmware_string())
@@ -65,19 +69,29 @@ fn main() {
         p1.len(),
         frame_len(&p1).div_ceil(63)
     );
-    send(&mut dev, &p1).expect("кадр 1");
+    // Без expect: при ошибке кадра гасим панель и выходим с кодом, а не падаем с паникой.
+    let run = |dev: &mut Device| -> Result<(), String> {
+        send(dev, &p1).map_err(|e| format!("кадр 1: {e}"))?;
+        std::thread::sleep(std::time::Duration::from_secs(2));
 
-    std::thread::sleep(std::time::Duration::from_secs(2));
+        let p2 = grad(0.5);
+        println!("sync_probe: шлю SC-кадр 2");
+        send(dev, &p2).map_err(|e| format!("кадр 2: {e}"))?;
 
-    // Кадр 2: инвертированный градиент — проверка, что панель принимает обновления.
-    let p2 = grad(0.5);
-    println!("sync_probe: шлю SC-кадр 2");
-    send(&mut dev, &p2).expect("кадр 2");
-
-    std::thread::sleep(std::time::Duration::from_secs(2));
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        Ok(())
+    };
+    if let Err(e) = run(&mut dev) {
+        eprintln!("sync_probe: ошибка: {e}");
+        let _ = dev.turn_off_all();
+        std::process::exit(1);
+    }
 
     // Гасим: 0x97 ×4 + чёрный (совместимость со старыми прошивками).
-    dev.turn_off_all().expect("off");
+    if let Err(e) = dev.turn_off_all() {
+        eprintln!("sync_probe: не удалось выключить: {e}");
+        std::process::exit(1);
+    }
     println!("sync_probe: готово, подсветка выключена");
 }
 
