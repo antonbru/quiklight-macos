@@ -78,6 +78,35 @@ impl Settings {
         (1000 / fps).clamp(16, 50)
     }
 
+    /// Ручная раскладка сходится с эффективным числом LED?
+    /// Пустая раскладка (0 = авто) — всегда да.
+    pub fn layout_matches_led_count(&self, device_led: Option<u16>) -> bool {
+        self.layout.total() == 0 || self.layout.total() == self.led_count_effective(device_led)
+    }
+
+    /// Привести значения к безопасным диапазонам (защита от NaN/переполнений
+    /// на границе `SetSettings`: UI клампит контролы, но Settings никому не
+    /// запрещает поля собирать вручную).
+    pub fn sanitized(mut self) -> Self {
+        self.led_count = self.led_count.min(500);
+        self.layout.left = self.layout.left.min(1000);
+        self.layout.top = self.layout.top.min(1000);
+        self.layout.right = self.layout.right.min(1000);
+        self.layout.bottom = self.layout.bottom.min(1000);
+        self.fps = self.fps.clamp(20, 60);
+        self.gamma = if self.gamma.is_finite() {
+            self.gamma.clamp(0.5, 2.5)
+        } else {
+            1.0
+        };
+        self.saturation = if self.saturation.is_finite() {
+            self.saturation.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        self
+    }
+
     /// Конфиг постобработки для `ColorExtractor`.
     pub fn postprocess(&self) -> PostProcessConfig {
         PostProcessConfig {
@@ -131,6 +160,49 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(s.layout_effective(Some(51)).total(), 20);
+    }
+
+    #[test]
+    fn sanitized_clamps_and_fixes_non_finite() {
+        let s = Settings {
+            led_count: u16::MAX,
+            fps: 5,
+            gamma: f32::NAN,
+            saturation: f32::INFINITY,
+            ..Settings::default()
+        }
+        .sanitized();
+        assert_eq!(s.led_count, 500);
+        assert_eq!(s.fps, 20);
+        assert_eq!(s.gamma, 1.0);
+        assert_eq!(s.saturation, 1.0);
+    }
+
+    #[test]
+    fn layout_must_match_led_count() {
+        // Только «Верх=29» при устройстве на 51 LED — невалидная частичная раскладка.
+        let s = Settings {
+            layout: EdgeLayout {
+                left: 0,
+                top: 29,
+                right: 0,
+                bottom: 0,
+            },
+            ..Settings::default()
+        };
+        assert!(!s.layout_matches_led_count(Some(51)));
+        // Пустая раскладка (авто) всегда валидна; полная — когда сумма совпала.
+        assert!(Settings::default().layout_matches_led_count(Some(51)));
+        let full = Settings {
+            layout: EdgeLayout {
+                left: 17,
+                top: 17,
+                right: 17,
+                bottom: 0,
+            },
+            ..Settings::default()
+        };
+        assert!(full.layout_matches_led_count(Some(51)));
     }
 
     #[test]
