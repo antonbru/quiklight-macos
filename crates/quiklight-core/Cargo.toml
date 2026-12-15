@@ -2,6 +2,7 @@
 name = "quiklight-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 description = "Ядро QuikLight: протокол RB/SC и HID-транспорт для панели Robobloq QuikLight"
 
 [dependencies]
